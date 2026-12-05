@@ -31,7 +31,8 @@ Additional enhancements:
 - Announces the **VLC window title** when switching back into VLC instead of announcing `Mute graphic`.
 - Automatic recording state change (`event_stateChange`) and playback speed (`event_nameChange`) announcements.
 - Spin button value announcements, Media Information dialog Tab fix, HTML/style tag stripping, and Qt5 editable text cursor/selection tracking.
-- Configurable elapsed time & volume verbosity in NVDA Settings → VLC (or assign a gesture to Toggle verbosity in Input Gestures).
+- Configurable elapsed time & volume verbosity in **NVDA Settings → VLC** (or assign a gesture to Toggle verbosity in Input Gestures).
+- **Automatic GitHub Update Checks:** Automatically checks GitHub Releases shortly after NVDA starts and notifies you with release notes and one-click download & install when a newer version is published (configurable in **NVDA Settings → VLC**, including a **Check for updates now** button and an optional Input Gestures command).
 
 ## Installation
 

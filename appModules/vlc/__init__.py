@@ -54,9 +54,17 @@ from string import printable
 addonHandler.initTranslation()
 
 confspec = {
-	"reportTimeWhenTrackSlips": "boolean(default=true)"
+	"reportTimeWhenTrackSlips": "boolean(default=true)",
+	"autoCheckUpdates": "boolean(default=true)",
+	"lastUpdateCheck": "integer(default=0)",
+	"skippedVersion": "string(default='')",
 }
-config.conf.spec['VLC'] = confspec
+if 'VLC' not in config.conf.spec:
+	config.conf.spec['VLC'] = dict(confspec)
+else:
+	for _k, _v in confspec.items():
+		if _k not in config.conf.spec['VLC']:
+			config.conf.spec['VLC'][_k] = _v
 
 # 3-state VLC loop mode constants
 LOOP_NONE = 0
@@ -111,9 +119,7 @@ class AppModule(appModuleHandler.AppModule):
 			# TRANSLATORS: Window or panel that contains the playlist when it is inside main window
 			u'PlaylistWidgetClassWindow': _("Playlist")
 		}
-		if hasattr(settingsDialogs, 'SettingsPanel'):
-			NVDASettingsDialog.categoryClasses.append(VLCPanel)
-		else:
+		if not hasattr(settingsDialogs, 'SettingsPanel'):
 			self.prefsMenu = gui.mainFrame.sysTrayIcon.preferencesMenu
 			# TRANSLATORS: The configuration option in NVDA Preferences menu
 			self.VLCSettingsItem = self.prefsMenu.Append(wx.ID_ANY, u"VLC...", _("Change VLC appModule settings"))
@@ -121,9 +127,7 @@ class AppModule(appModuleHandler.AppModule):
 
 	def terminate(self):
 		try:
-			if hasattr(settingsDialogs, 'SettingsPanel'):
-				NVDASettingsDialog.categoryClasses.remove(VLCPanel)
-			else:
+			if not hasattr(settingsDialogs, 'SettingsPanel'):
 				self.prefsMenu.RemoveItem(self.VLCSettingsItem)
 		except Exception:
 			pass
@@ -1141,17 +1145,3 @@ class VLCSettings(settingsDialogs.SettingsDialog):
 	def onOk(self, evt):
 		config.conf['VLC']['reportTimeWhenTrackSlips'] = self.reportTimeEnabled.GetValue()
 		super(VLCSettings, self).onOk(evt)
-
-
-class VLCPanel(SettingsPanel):
-	# TRANSLATORS: Settings panel title
-	title = _("VLC")
-
-	def makeSettings(self, sizer):
-		# TRANSLATORS: Report time checkbox
-		self.reportTimeEnabled = wx.CheckBox(self, wx.NewId(), label=_("Announce elapsed time and volume"))
-		self.reportTimeEnabled.SetValue(config.conf['VLC']['reportTimeWhenTrackSlips'])
-		sizer.Add(self.reportTimeEnabled, border=10, flag=wx.BOTTOM)
-
-	def onSave(self):
-		config.conf['VLC']['reportTimeWhenTrackSlips'] = self.reportTimeEnabled.GetValue()
