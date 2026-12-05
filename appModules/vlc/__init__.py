@@ -1,0 +1,1157 @@
+# -*- coding: UTF-8 -*-
+
+# Enhanced appModule for VLC Media Player 3.x
+# This file is covered by the GNU General Public License.
+# See the file COPYING.txt for more details.
+# Original Copyright (C) 2015-2018 Javi Dominguez <fjavids@gmail.com>
+# Enhancements (3-state loop, mute, recording, speed, hidden status bar fallback,
+# window title on focus, and Ctrl+L playlist mode) by Arslan Anwar.
+
+from .py3compatibility import *
+import appModuleHandler
+import addonHandler
+from NVDAObjects.IAccessible import IAccessible, qt
+from NVDAObjects.behaviors import Dialog
+import controlTypes
+# controlTypes module compatibility with old versions of NVDA
+if not hasattr(controlTypes, "Role"):
+	setattr(controlTypes, "Role", type('Enum', (), dict(
+	[(x.split("ROLE_")[1], getattr(controlTypes, x)) for x in dir(controlTypes) if x.startswith("ROLE_")])))
+if not hasattr(controlTypes, "State"):
+	setattr(controlTypes, "State", type('Enum', (), dict(
+	[(x.split("STATE_")[1], getattr(controlTypes, x)) for x in dir(controlTypes) if x.startswith("STATE_")])))
+# End of compatibility fixes
+import api
+import winUser
+import ui
+import globalVars
+from speech import speakObject, SpeechMode
+import tones
+from time import sleep, time
+from scriptHandler import script
+import textInfos
+import re
+import gui
+import wx
+import config
+from gui import settingsDialogs
+try:
+	from gui import NVDASettingsDialog
+	from gui.settingsDialogs import SettingsPanel
+except Exception:
+	SettingsPanel = object
+import os.path
+import appModules
+appModules.__path__.insert(0, os.path.abspath(os.path.dirname(__file__)))
+try:
+	from .qtEditableText import QTEditableText, SpecialAlphanumeric
+except Exception:
+	from NVDAObjects.behaviors import EditableTextWithAutoSelectDetection as QTEditableText
+	SpecialAlphanumeric = {}
+appModules.__path__.pop(0)
+from string import printable
+
+addonHandler.initTranslation()
+
+confspec = {
+	"reportTimeWhenTrackSlips": "boolean(default=true)"
+}
+config.conf.spec['VLC'] = confspec
+
+# 3-state VLC loop mode constants
+LOOP_NONE = 0
+LOOP_ALL = 1
+LOOP_ONE = 2
+
+
+def stripHtmlTags(text):
+	"""Removes <style>...</style> blocks and HTML tags from VLC Qt5 descriptions."""
+	if not text or "<" not in text:
+		return text
+	cleaned = re.sub(r"<style[^>]*>.*?</style>", "", text, flags=re.IGNORECASE | re.DOTALL)
+	cleaned = re.sub(r"<[^>]+>", " ", cleaned)
+	cleaned = cleaned.replace("&nbsp;", " ").replace("&amp;", "&").replace("&lt;", "<").replace("&gt;", ">").replace("&quot;", "\"")
+	return re.sub(r"\s+", " ", cleaned).strip()
+
+
+def isSpeedString(text):
+	"""Returns True when text matches a VLC playback speed string like '1.00x' or '1.25x'."""
+	if not text:
+		return False
+	clean = text.strip().lower()
+	return len(clean) >= 2 and clean.endswith("x") and clean[:-1].replace(".", "").isdigit()
+
+
+def formatSpeedMessage(speed):
+	"""Formats speed readout, announcing 'Normal speed: 1.00x' for 1.00x."""
+	s = (speed or "1.00x").strip()
+	if s.lower() in ("1.00x", "1.0x", "1x"):
+		# TRANSLATORS: Message when playback speed is reset to normal (1.00x)
+		return _("Normal speed: %s") % s
+	# TRANSLATORS: Message when playback speed changes
+	return _("Speed: %s") % s
+
+
+class AppModule(appModuleHandler.AppModule):
+
+	# TRANSLATORS: category for VLC input gestures
+	scriptCategory = _("VLC")
+
+	speechOnDemand = {"speakOnDemand": True} if hasattr(SpeechMode, "onDemand") else {}
+
+	def __init__(self, *args, **kwargs):
+		super(AppModule, self).__init__(*args, **kwargs)
+		self.tpItemIndex = 100
+		self.anchoredPlaylist = False
+		self._isRecording = False
+		self._isMuted = False
+		self._loopMode = LOOP_NONE
+		self._lastSpeed = "1.00x"
+		self.embeddedWindows = {
+			# TRANSLATORS: Window or panel that contains the playlist when it is inside main window
+			u'PlaylistWidgetClassWindow': _("Playlist")
+		}
+		if hasattr(settingsDialogs, 'SettingsPanel'):
+			NVDASettingsDialog.categoryClasses.append(VLCPanel)
+		else:
+			self.prefsMenu = gui.mainFrame.sysTrayIcon.preferencesMenu
+			# TRANSLATORS: The configuration option in NVDA Preferences menu
+			self.VLCSettingsItem = self.prefsMenu.Append(wx.ID_ANY, u"VLC...", _("Change VLC appModule settings"))
+			gui.mainFrame.sysTrayIcon.Bind(wx.EVT_MENU, self.onVLCMenu, self.VLCSettingsItem)
+
+	def terminate(self):
+		try:
+			if hasattr(settingsDialogs, 'SettingsPanel'):
+				NVDASettingsDialog.categoryClasses.remove(VLCPanel)
+			else:
+				self.prefsMenu.RemoveItem(self.VLCSettingsItem)
+		except Exception:
+			pass
+
+	def onVLCMenu(self, evt):
+		gui.mainFrame._popupSettingsDialog(VLCSettings)
+
+	def chooseNVDAObjectOverlayClasses(self, obj, clsList):
+		if obj.role == controlTypes.Role.APPLICATION:
+			obj.parent = api.getDesktopObject()
+			clsList.insert(0, VLC_application)
+		if obj.windowClassName == u'Qt5QWindowIcon':
+			if obj.role == controlTypes.Role.BORDER or obj.role == controlTypes.Role.PANE:
+				if obj.childCount == 3:
+					if obj.lastChild and obj.lastChild.role == controlTypes.Role.STATICTEXT:
+						obj.role = controlTypes.Role.STATUSBAR
+						clsList.insert(0, VLC_StatusBar)
+					elif (
+						obj.lastChild
+						and obj.lastChild.firstChild
+						and obj.lastChild.firstChild.firstChild
+						and obj.lastChild.firstChild.firstChild.role == controlTypes.Role.MENUBUTTON
+					):
+						obj.role = controlTypes.Role.PANEL
+						# TRANSLATORS: Title of the panel that contains the playlist when it is inside main window
+						obj.name = _("Playlist")
+						obj.isPresentableFocusAncestor = False
+						clsList.insert(0, VLC_AnchoredPlaylist)
+				else:
+					obj.role = controlTypes.Role.LAYEREDPANE
+					if obj.windowText in self.embeddedWindows:
+						obj.name = self.embeddedWindows[obj.windowText]
+					elif api.getForegroundObject() and api.getForegroundObject().name and obj.windowText != api.getForegroundObject().name:
+						obj.description = obj.windowText
+					clsList.insert(0, VLC_pane)
+			elif obj.role == controlTypes.Role.WINDOW:
+				if obj.firstChild and obj.firstChild.role == controlTypes.Role.MENUBAR:
+					clsList.insert(0, VLC_mainWindow)
+				elif obj.windowStyle == 1442840576:
+					if obj.windowText in self.embeddedWindows:
+						obj.name = self.embeddedWindows[obj.windowText]
+						obj.isPresentableFocusAncestor = True
+					else:
+						obj.description = obj.windowText
+					clsList.insert(0, VLC_EmbeddedWindow)
+			elif obj.windowStyle == -1764884480 and obj.isFocusable:
+				try:
+					container = obj.container.container.container.container
+				except AttributeError:
+					pass
+				else:
+					if container and container.name and container.role == controlTypes.Role.LAYEREDPANE:
+						if obj.previous and obj.previous.role == controlTypes.Role.STATICTEXT:
+							obj.name = obj.previous.name
+						clsList.insert(0, VLC_mediaInfo)
+		if obj.role == controlTypes.Role.SPINBUTTON:
+			clsList.insert(0, VLC_spinButton)
+		if obj.role == controlTypes.Role.DIALOG and (obj.windowClassName == u'Qt5QWindowToolSaveBits' or obj.windowClassName == u'Qt5QWindowIcon'):
+			clsList.insert(0, VLC_Dialog)
+		if obj.role == controlTypes.Role.LISTITEM and obj.windowText == u'StandardPLPanelClassWindow':
+			clsList.insert(0, VLC_PlaylistItem)
+		if obj.role == controlTypes.Role.EDITABLETEXT and obj.parent.__class__ == VLC_pane:
+			clsList.insert(0, VLC_EditableText)
+
+	def event_foreground(self, obj, nextHandler):
+		appWindow = api.getForegroundObject().parent
+		if appWindow and appWindow.role == controlTypes.Role.APPLICATION:
+			api.setFocusObject(appWindow)
+		nextHandler()
+
+	def event_gainFocus(self, obj, nextHandler):
+		if obj.role == controlTypes.Role.MENUBAR and hasattr(obj.parent, "playbackControls"):
+			api.setFocusObject(obj.parent)
+		elif (
+			(obj.role == controlTypes.Role.MENUITEM and obj.parent and obj.parent.parent and obj.parent.parent.windowClassName == u'#32768')
+			or (obj.role == controlTypes.Role.POPUPMENU and obj.parent and obj.parent.windowClassName == u'#32768')
+		):
+			api.setFocusObject(obj)
+		if controlTypes.State.INVISIBLE in obj.states:
+			fg = api.getForegroundObject()
+			if fg:
+				fg.setFocus()
+		elif obj.description and "<html" in obj.description.lower():
+			obj.description = stripHtmlTags(obj.description)
+		nextHandler()
+
+	def event_becomeNavigatorObject(self, obj, nextHandler, *args, **kwargs):
+		if obj.description and "<html" in obj.description.lower():
+			obj.description = stripHtmlTags(obj.description)
+		nextHandler()
+
+	def event_stateChange(self, obj, nextHandler):
+		try:
+			name = obj.name or obj.description
+			if name:
+				cleanName = name.replace("&", "").split("\t")[0].strip()
+				if cleanName.lower() in ("record", _("Record").lower()) and obj.role in (
+					controlTypes.Role.MENUITEM,
+					controlTypes.Role.CHECKBOX,
+					controlTypes.Role.BUTTON,
+					controlTypes.Role.TOGGLEBUTTON,
+				):
+					isRecording = (
+						controlTypes.State.CHECKED in obj.states
+						or controlTypes.State.PRESSED in obj.states
+					)
+					if isRecording != self._isRecording:
+						self._isRecording = isRecording
+						if isRecording:
+							# TRANSLATORS: Message when recording starts
+							ui.message(_("Recording started"))
+						else:
+							# TRANSLATORS: Message when recording stops
+							ui.message(_("Recording stopped"))
+		except Exception:
+			pass
+		nextHandler()
+
+	def event_nameChange(self, obj, nextHandler):
+		try:
+			name = obj.name
+			if name and obj.parent and obj.parent.role == controlTypes.Role.STATUSBAR:
+				if isSpeedString(name):
+					nameClean = name.strip().lower()
+					if nameClean != self._lastSpeed:
+						self._lastSpeed = nameClean
+						ui.message(formatSpeedMessage(name))
+		except Exception:
+			pass
+		nextHandler()
+
+	def script_controlPaneToForeground(self, gesture):
+		obj = api.getForegroundObject()
+		if hasattr(obj, "playbackControls"):
+			api.setFocusObject(obj)
+			obj.moveToItem(self.tpItemIndex)
+			tones.beep(1200, 30)
+		else:
+			tones.beep(200, 30)
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_controlPaneToForeground.__doc__ = _("Use it in the main window if tabulating between playback controls stopped working. It'll tries to bring the focus to the playback control pane to get it to work again.")
+
+	def script_toggleVerbosity(self, gesture):
+		if config.conf['VLC']['reportTimeWhenTrackSlips']:
+			config.conf['VLC']['reportTimeWhenTrackSlips'] = False
+			# TRANSLATORS: Message when elapsed time and volume announcements are disabled
+			ui.message(_("Announce elapsed time and volume off"))
+		else:
+			config.conf['VLC']['reportTimeWhenTrackSlips'] = True
+			# TRANSLATORS: Message when elapsed time and volume announcements are enabled
+			ui.message(_("Announce elapsed time and volume on"))
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_toggleVerbosity.__doc__ = _("Toggle verbosity: if enabled, it will announce the elapsed time and volume")
+
+	def script_leaveMenu(self, gesture):
+		gesture.send()
+		fg = api.getForegroundObject()
+		focused = api.getFocusObject()
+		# A menuitem from VLC_mainWindow that should let go the focus but keeps it
+		if (
+			hasattr(fg, "playbackControls")
+			and focused.role == controlTypes.Role.MENUITEM
+			and controlTypes.State.FOCUSED not in focused.states
+		):
+			# If it is an item in a submenu
+			if (
+				focused.parent
+				and focused.parent.role == controlTypes.Role.POPUPMENU
+				and focused.parent.parent
+				and focused.parent.parent.role == controlTypes.Role.MENUITEM
+				and focused.simpleParent
+				and focused.simpleParent.simpleParent
+				and focused.simpleParent.simpleParent.role != controlTypes.Role.MENUBAR
+			):
+				api.setFocusObject(focused.simpleParent)
+				focused.simpleParent.reportFocus()
+			else:
+				api.setFocusObject(fg)
+				if fg.name:
+					ui.message(fg.name)
+
+	def script_toggleRecord(self, gesture):
+		focused = api.getFocusObject()
+		if focused and focused.role == controlTypes.Role.EDITABLETEXT:
+			gesture.send()
+			return
+		gesture.send()
+		self._isRecording = not self._isRecording
+		if self._isRecording:
+			# TRANSLATORS: Message when recording starts
+			ui.message(_("Recording started"))
+		else:
+			# TRANSLATORS: Message when recording stops
+			ui.message(_("Recording stopped"))
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_toggleRecord.__doc__ = _("Toggles recording and announces the state change.")
+
+	def script_togglePlaylist(self, gesture):
+		focused = api.getFocusObject()
+		if focused and focused.role == controlTypes.Role.EDITABLETEXT:
+			gesture.send()
+			return
+		gesture.send()
+		sleep(0.2)
+		fg = api.getForegroundObject()
+		if hasattr(fg, "isAnchoredPlaylistOpen"):
+			if fg.isAnchoredPlaylistOpen():
+				self.anchoredPlaylist = True
+				# TRANSLATORS: Announced when VLC anchored playlist is opened
+				ui.message(_("Playlist"))
+				# If focus stayed stuck on the main window, move into the playlist target
+				curFocus = api.getFocusObject()
+				if curFocus == fg or (curFocus and curFocus.role == controlTypes.Role.WINDOW):
+					target = fg.anchoredPlaylist
+					if target:
+						try:
+							if not target.setFocus():
+								api.setNavigatorObject(target)
+								api.moveMouseToNVDAObject(target)
+								fg.mouseClick()
+						except Exception:
+							pass
+			else:
+				self.anchoredPlaylist = False
+				# TRANSLATORS: Announced when VLC anchored playlist is closed
+				ui.message(_("Playlist closed"))
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_togglePlaylist.__doc__ = _("Toggles VLC Playlist view and announces whether it opened or closed.")
+
+	@script(**speechOnDemand)
+	def script_appVolumeControl(self, gesture):
+		focused = api.getFocusObject()
+		if focused and focused.role == controlTypes.Role.EDITABLETEXT:
+			gesture.send()
+			return
+		gesture.send()
+		fg = api.getForegroundObject()
+		if hasattr(fg, "reportVolume"):
+			self._isMuted = False
+			if config.conf['VLC']['reportTimeWhenTrackSlips']:
+				sleep(0.05)
+				fg.reportVolume()
+
+	__gestures = {
+		"kb:NVDA+F5": "controlPaneToForeground",
+		"kb:escape": "leaveMenu",
+		"kb:shift+r": "toggleRecord",
+		"kb:control+l": "togglePlaylist",
+		"kb:control+upArrow": "appVolumeControl",
+		"kb:control+downArrow": "appVolumeControl",
+	}
+
+
+class VLC_Dialog(Dialog):
+
+	def event_gainFocus(self):
+		self.reportFocus()
+		api.setForegroundObject(self)
+
+
+class VLC_EmbeddedWindow(IAccessible):
+
+	def event_focusEntered(self):
+		if self.isPresentableFocusAncestor:
+			self.reportFocus()
+
+
+class VLC_application(qt.Application):
+	pass
+
+
+class VLC_mainWindow(IAccessible):
+
+	# TRANSLATORS: category for VLC input gestures
+	scriptCategory = _("VLC")
+
+	speechOnDemand = {"speakOnDemand": True} if hasattr(SpeechMode, "onDemand") else {}
+
+	def _get_playbackControls(self):
+		controls = []
+		try:
+			toolPane = self.getChild(2).getChild(3)
+			raw = (
+				list(toolPane.children)
+				+ list(toolPane.firstChild.children)
+				+ list(toolPane.getChild(1).children)
+				+ list(toolPane.getChild(2).recursiveDescendants)
+			)
+			controls = [
+				c for c in raw
+				if c.role not in (
+					controlTypes.Role.GRIP,
+					controlTypes.Role.BORDER,
+					controlTypes.Role.LAYEREDPANE,
+				)
+			]
+			# Add mute button
+			try:
+				muteBtn = toolPane.getChild(3).firstChild
+				if muteBtn and controlTypes.State.INVISIBLE not in muteBtn.states:
+					controls.append(muteBtn)
+			except Exception:
+				pass
+		except Exception:
+			pass
+		# Include optional bookmark buttons if present
+		fg = api.getForegroundObject()
+		try:
+			bt = fg.simpleNext.simpleNext
+		except Exception:
+			bt = None
+		if bt and bt.processID == self.processID:
+			controls.append(bt)
+			try:
+				if bt.next and bt.next.next:
+					controls.append(bt.next.next)
+			except Exception:
+				pass
+		return controls
+
+	def _get_volumeDisplay(self):
+		try:
+			return self.getChild(2).getChild(3).getChild(3).getChild(1)
+		except Exception:
+			return None
+
+	def _get_playPauseButton(self):
+		try:
+			return self.getChild(2).getChild(3).getChild(5)
+		except Exception:
+			pass
+		for ctrl in self.playbackControls:
+			info = ("%s %s" % (ctrl.name or "", ctrl.description or "")).lower()
+			if "pause" in info or _("Pause").lower() in info or ("play" in info and "playlist" not in info and "stop" not in info):
+				return ctrl
+		return None
+
+	def getMuteButton(self):
+		try:
+			muteBtn = self.getChild(2).getChild(3).getChild(3).firstChild
+			if muteBtn:
+				return muteBtn
+		except Exception:
+			pass
+		for ctrl in self.playbackControls:
+			info = ("%s %s" % (ctrl.name or "", ctrl.description or "")).lower()
+			if "mute" in info:
+				return ctrl
+		return None
+
+	def isMuteUnmuteDesc(self, muteBtn):
+		if not muteBtn:
+			return False
+		info = ("%s %s" % (muteBtn.name or "", muteBtn.description or "")).lower()
+		return "unmute" in info
+
+	def getPlaylistPanel(self):
+		"""Returns the visible anchored playlist container inside the main window, or None."""
+		try:
+			central = self.getChild(2)
+			# Child 1 is the video/playlist stacked pane in VLC 3.x MSAA tree
+			pane = central.getChild(1)
+			if not pane or controlTypes.State.INVISIBLE in pane.states:
+				return None
+			for desc in pane.recursiveDescendants:
+				if controlTypes.State.INVISIBLE in desc.states:
+					continue
+				if desc.role in (
+					controlTypes.Role.TREEVIEW,
+					controlTypes.Role.LIST,
+					controlTypes.Role.EDITABLETEXT,
+				):
+					return pane
+		except Exception:
+			pass
+		return None
+
+	def isAnchoredPlaylistOpen(self):
+		return self.getPlaylistPanel() is not None
+
+	def _get_anchoredPlaylist(self):
+		panel = self.getPlaylistPanel()
+		if panel:
+			# Prefer tracks tree/list, then search edit box, then split button
+			preferredRoles = (
+				controlTypes.Role.TREEVIEW,
+				controlTypes.Role.LIST,
+				controlTypes.Role.EDITABLETEXT,
+				controlTypes.Role.SPLITBUTTON,
+			)
+			for targetRole in preferredRoles:
+				try:
+					for desc in panel.recursiveDescendants:
+						if desc.role == targetRole and controlTypes.State.INVISIBLE not in desc.states:
+							return desc
+				except Exception:
+					pass
+		try:
+			searchBox = self.getChild(2).getChild(1).getChild(2).getChild(2)
+			if searchBox.role == controlTypes.Role.EDITABLETEXT and controlTypes.State.INVISIBLE not in searchBox.states:
+				return searchBox
+		except Exception:
+			pass
+		try:
+			splitButton = self.getChild(2).getChild(1).getChild(1).getChild(3)
+			if splitButton.role == controlTypes.Role.SPLITBUTTON and controlTypes.State.INVISIBLE not in splitButton.states:
+				return splitButton
+		except Exception:
+			pass
+		return None
+
+	def event_foreground(self):
+		api.setFocusObject(self)
+
+	def event_gainFocus(self):
+		api.setForegroundObject(self)
+		self.description = ""
+		if not self.focusDialog():
+			# Announce the VLC window title when focusing back into VLC
+			# instead of speaking the currently selected playback control (e.g. Mute graphic)
+			if self.name:
+				ui.message(self.name)
+			else:
+				self.reportFocus()
+
+	def composeTime(self, t="00:00"):
+		"""Convert time from hh:mm:ss or mm:ss to h hours m minutes s seconds."""
+		t = (t or "").strip()
+		if t.startswith("-"):
+			t = t[1:].strip()
+		parts = t.split(":")
+		if len(parts) == 3:
+			hours, minutes, seconds = parts
+			try:
+				hours = int(hours)
+			except ValueError:
+				return ""
+			if hours > 1:
+				# TRANSLATORS: Expressing time, several hours, in plural.
+				cTime = _("%d hours ") % hours
+			else:
+				# TRANSLATORS: Expressing time, one hour, in singular.
+				cTime = _("%d hour ") % hours
+		elif len(parts) == 2:
+			minutes, seconds = parts
+			cTime = ""
+		else:
+			return ""
+		try:
+			minutes = int(minutes)
+			seconds = int(seconds)
+		except ValueError:
+			return ""
+		if minutes > 0:
+			if minutes > 1:
+				# TRANSLATORS: Expressing time, several minutes, in plural.
+				cTime = _("%s%d minutes ") % (cTime, minutes)
+			else:
+				# TRANSLATORS: Expressing time, one minute, in singular.
+				cTime = _("%s%d minute ") % (cTime, minutes)
+		if seconds > 1:
+			# TRANSLATORS: Expressing time, several seconds, in plural.
+			cTime = _("%s %d seconds") % (cTime, seconds)
+		else:
+			# TRANSLATORS: Expressing time, one second, in singular.
+			cTime = _("%s %d second") % (cTime, seconds)
+		return cTime.strip()
+
+	def getTrackTitle(self):
+		# Primary: StatusBar title child
+		try:
+			status = self.getChild(1)
+			if status and status.role == controlTypes.Role.STATUSBAR:
+				title = status.getChild(1).name
+				if title and title.strip():
+					return title.strip()
+		except Exception:
+			pass
+		# Fallback: Main window title when Status Bar is hidden
+		winTitle = (self.name or "").strip()
+		suffix = " - vlc media player"
+		if winTitle.lower().endswith(suffix):
+			return winTitle[:-len(suffix)].strip()
+		if winTitle and winTitle.lower() != "vlc media player":
+			return winTitle
+		return ""
+
+	def getRawTime(self):
+		# Primary: StatusBar time child (e.g. "01:23/04:56")
+		try:
+			status = self.getChild(1)
+			if status and status.role == controlTypes.Role.STATUSBAR:
+				for child in reversed(status.children):
+					if child.name and "/" in child.name:
+						return child.name.strip()
+		except Exception:
+			pass
+		# Fallback: always-visible Seek Bar [0]=Elapsed, [2]=Total/Remaining
+		try:
+			seekBar = self.getChild(2).getChild(2)
+			if seekBar and seekBar.childCount >= 3:
+				elapsed = (seekBar.getChild(0).name or "").strip()
+				total = (seekBar.getChild(2).name or "").strip()
+				if total.startswith("-"):
+					total = total[1:].strip()
+				if elapsed or total:
+					return "%s/%s" % (elapsed, total)
+		except Exception:
+			pass
+		return ""
+
+	def getStatusBarSpeed(self):
+		try:
+			status = self.getChild(1)
+			if status and status.role == controlTypes.Role.STATUSBAR:
+				for child in status.children:
+					if child.name and isSpeedString(child.name):
+						return child.name.strip()
+		except Exception:
+			pass
+		return ""
+
+	def isPlaying(self):
+		"""Looks at the Play/Pause button to see if playback is active."""
+		btn = self.playPauseButton
+		if not btn:
+			return False
+		info = ("%s %s" % (btn.name or "", btn.description or "")).lower()
+		# TRANSLATORS: As seen in the button Play/Pause of the interface
+		return _("Pause").lower() in info or "pause" in info
+
+	def isChecked(self, c):
+		"""Looks if checked: c=1=Shuffle and c=2=Repeat."""
+		obj = api.getForegroundObject()
+		try:
+			if controlTypes.State.CHECKED in obj.getChild(2).getChild(3).children[3:][-c].states:
+				return True
+		except Exception:
+			pass
+		return False
+
+	def getLoopModeLabel(self, mode):
+		if mode == LOOP_ALL:
+			# TRANSLATORS: Loop all playlist items mode
+			return _("Loop all")
+		elif mode == LOOP_ONE:
+			# TRANSLATORS: Loop current single item mode
+			return _("Loop one")
+		# TRANSLATORS: No loop mode
+		return _("No loop")
+
+	def resolveAndSpeakLoopTransition(self, before, after):
+		"""VLC cycles deterministically: No loop (Off) -> Loop all (On) -> Loop one (On) -> No loop (Off)."""
+		if not after:
+			self.appModule._loopMode = LOOP_NONE
+		elif not before and after:
+			self.appModule._loopMode = LOOP_ALL
+		else:
+			self.appModule._loopMode = LOOP_ONE
+		ui.message(self.getLoopModeLabel(self.appModule._loopMode))
+
+	def resolveAndSpeakMuteTransition(self, wasUnmute, muteBtn):
+		if muteBtn:
+			nowUnmute = self.isMuteUnmuteDesc(muteBtn)
+			if nowUnmute:
+				self.appModule._isMuted = True
+			elif wasUnmute and not nowUnmute:
+				self.appModule._isMuted = False
+			else:
+				self.appModule._isMuted = not self.appModule._isMuted
+		else:
+			self.appModule._isMuted = not self.appModule._isMuted
+		if self.appModule._isMuted:
+			# TRANSLATORS: Message when VLC audio is muted
+			ui.message(_("Muted"))
+		else:
+			# TRANSLATORS: Message when VLC audio is unmuted
+			ui.message(_("Unmuted"))
+
+	def sayElapsedTime(self):
+		rawTime = self.getRawTime()
+		if rawTime and "/" in rawTime:
+			elapsedTime = rawTime.split("/")[0]
+			spoken = self.composeTime(elapsedTime)
+			if spoken:
+				ui.message(spoken)
+
+	def reportVolume(self):
+		vol = self.volumeDisplay
+		if vol and vol.value:
+			valStr = str(vol.value).strip()
+			if valStr and "%" not in valStr:
+				valStr = "%s%%" % valStr
+			# TRANSLATORS: Volume level announcement
+			ui.message(_("Volume %s") % valStr)
+
+	def moveToItem(self, index):
+		toolPaneItems = [
+			item for item in self.playbackControls
+			if controlTypes.State.INVISIBLE not in item.states
+			and controlTypes.State.UNAVAILABLE not in item.states
+		]
+		if len(toolPaneItems) == 0:
+			# TRANSLATORS: Message when there are no playback controls visible on screen, or the addon can't find them.
+			ui.message(_("There are no controls available"))
+			return
+		if index >= len(toolPaneItems):
+			index = 0
+		if index < 0:
+			index = len(toolPaneItems) - 1
+		speakObject(toolPaneItems[index])
+		api.setNavigatorObject(toolPaneItems[index])
+		api.setMouseObject(toolPaneItems[index])
+		self.appModule.tpItemIndex = index
+
+	def script_moveToNextItem(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		try:
+			self.moveToItem(self.appModule.tpItemIndex + 1)
+		except Exception:
+			gesture.send()
+
+	def script_moveToPreviousItem(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		try:
+			self.moveToItem(self.appModule.tpItemIndex - 1)
+		except Exception:
+			gesture.send()
+
+	@script(**speechOnDemand)
+	def script_backAndForward(self, gesture):
+		gesture.send()
+		if not self.isAnchoredPlaylistOpen() and config.conf['VLC']['reportTimeWhenTrackSlips']:
+			sleep(0.05)
+			self.sayElapsedTime()
+
+	@script(**speechOnDemand)
+	def script_readStatusBar(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		messages = []
+		try:
+			title = self.getTrackTitle()
+			if not title:
+				# TRANSLATORS: Message when the playlist is empty and there is no track to play
+				ui.message(_("Empty"))
+				return
+			messages.append(title)
+			rawTime = self.getRawTime()
+			if rawTime and "/" in rawTime:
+				elapsedRaw, totalRaw = rawTime.split("/", 1)
+				elapsedTime = self.composeTime(elapsedRaw)
+				totalTime = self.composeTime(totalRaw)
+				if elapsedTime or totalTime:
+					# TRANSLATORS: elapsed time of total time
+					messages.append(_("%s of %s") % (elapsedTime, totalTime))
+			if self.isPlaying():
+				# TRANSLATORS: When announces that a track is playing
+				messages.append(_("playing"))
+
+			checkedItems = []
+			for o in self.playbackControls:
+				if o.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED in o.states:
+					desc = stripHtmlTags(o.description or o.name or "")
+					cleanDesc = desc.replace("&", "").split("\t")[0].strip()
+					if cleanDesc.lower() in ("record", _("Record").lower()):
+						self.appModule._isRecording = True
+						continue
+					if ("loop" in desc.lower() or "repeat" in desc.lower()) and self.appModule._loopMode in (LOOP_ALL, LOOP_ONE):
+						checkedItems.append(self.getLoopModeLabel(self.appModule._loopMode))
+					elif desc:
+						checkedItems.append("%s %s" % (desc, controlTypes.stateLabels[controlTypes.State.CHECKED]))
+
+			if self.appModule._isRecording:
+				# TRANSLATORS: Status bar indicator when recording is active
+				messages.append(_("recording"))
+
+			muteBtn = self.getMuteButton()
+			if self.appModule._isMuted or self.isMuteUnmuteDesc(muteBtn):
+				self.appModule._isMuted = True
+				messages.append(_("Muted"))
+
+			if checkedItems:
+				messages.append(", ".join(checkedItems))
+
+			ui.message("; ".join(messages))
+		except Exception:
+			pass
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_readStatusBar.__doc__ = _("Reads the information of the current playback.")
+
+	def script_doAction(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		obj = api.getNavigatorObject()
+		if obj not in self.playbackControls:
+			gesture.send()
+			return
+
+		info = ("%s %s" % (obj.name or "", obj.description or "")).lower()
+		isLoopCtrl = ("loop" in info or "repeat" in info)
+		isMuteCtrl = ("mute" in info)
+		loopBefore = (controlTypes.State.CHECKED in obj.states) if isLoopCtrl else False
+		muteWasUnmute = self.isMuteUnmuteDesc(obj) if isMuteCtrl else False
+
+		try:
+			obj.doAction()
+			sleep(0.1)
+			if isLoopCtrl:
+				self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
+			elif isMuteCtrl:
+				self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+			else:
+				for state in obj.states:
+					if state in controlTypes.stateLabels:
+						ui.message(controlTypes.stateLabels[state])
+				if obj.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED not in obj.states:
+					ui.message(_("unchecked"))
+		except Exception:
+			api.moveMouseToNVDAObject(obj)
+			x, y = winUser.getCursorPos()
+			if api.getDesktopObject().objectFromPoint(x, y) == obj:
+				self.mouseClick()
+				sleep(0.1)
+				if isLoopCtrl:
+					self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
+				elif isMuteCtrl:
+					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+			else:
+				tones.beep(200, 50)
+		self.focusDialog()
+
+	def mouseClick(self, button="left"):
+		if controlTypes.State.INVISIBLE in api.getMouseObject().states:
+			return False
+		if button == "left":
+			winUser.mouse_event(winUser.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+			winUser.mouse_event(winUser.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+			return True
+		if button == "right":
+			winUser.mouse_event(winUser.MOUSEEVENTF_RIGHTDOWN, 0, 0, 0, 0)
+			winUser.mouse_event(winUser.MOUSEEVENTF_RIGHTUP, 0, 0, 0, 0)
+			return True
+		return False
+
+	def getDialog(self):
+		fg = api.getForegroundObject()
+		if hasattr(fg, "playbackControls"):
+			obj = fg.simpleNext
+			while obj:
+				if obj.processID == fg.processID and controlTypes.State.INVISIBLE not in obj.states:
+					return obj
+				obj = obj.simpleNext
+		return None
+
+	def focusDialog(self):
+		dlg = self.getDialog()
+		if not dlg:
+			return False
+		if not dlg.setFocus():
+			api.moveMouseToNVDAObject(dlg)
+			self.mouseClick()
+		return True
+
+	def script_repeat(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		before = self.isChecked(2)
+		gesture.send()
+		sleep(0.15)
+		after = self.isChecked(2)
+		self.resolveAndSpeakLoopTransition(before, after)
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_repeat.__doc__ = _("Cycles loop mode and announces Loop all, Loop one, or No loop.")
+
+	def script_shuffle(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		ui.message(_("Shuffle mode"))
+		gesture.send()
+		sleep(0.15)
+		if self.isChecked(1):
+			ui.message(controlTypes.stateLabels[controlTypes.State.CHECKED])
+		else:
+			ui.message(_("unchecked"))
+
+	def script_toggleMute(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		muteBtn = self.getMuteButton()
+		wasUnmute = self.isMuteUnmuteDesc(muteBtn)
+		gesture.send()
+		sleep(0.1)
+		self.resolveAndSpeakMuteTransition(wasUnmute, self.getMuteButton())
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_toggleMute.__doc__ = _("Toggles mute and announces Muted or Unmuted.")
+
+	def script_normalSpeed(self, gesture):
+		gesture.send()
+		if self.isAnchoredPlaylistOpen():
+			return
+		sleep(0.05)
+		speed = self.getStatusBarSpeed() or "1.00x"
+		self.appModule._lastSpeed = speed.lower()
+		ui.message(_("Normal speed: %s") % speed)
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_normalSpeed.__doc__ = _("Resets playback speed to normal and announces Normal speed with its value.")
+
+	def script_speedKey(self, gesture):
+		gesture.send()
+		if self.isAnchoredPlaylistOpen():
+			return
+		sleep(0.1)
+		speed = self.getStatusBarSpeed()
+		if speed:
+			speedClean = speed.lower()
+			if speedClean != self.appModule._lastSpeed:
+				self.appModule._lastSpeed = speedClean
+				ui.message(formatSpeedMessage(speed))
+
+	@script(**speechOnDemand)
+	def script_sayVolume(self, gesture):
+		gesture.send()
+		if self.isAnchoredPlaylistOpen():
+			return
+		self.appModule._isMuted = False
+		if config.conf['VLC']['reportTimeWhenTrackSlips']:
+			sleep(0.05)
+			self.reportVolume()
+
+	def script_pushToFront(self, gesture):
+		if not self.focusDialog():
+			target = self.anchoredPlaylist
+			if target:
+				if not target.setFocus():
+					api.setNavigatorObject(target)
+					api.moveMouseToNVDAObject(target)
+					self.mouseClick()
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_pushToFront.__doc__ = _("Brings panels or dialogs that are displayed on the screen, but NVDA is unable to focus automatically to the fore.")
+
+	__gestures = {
+		"kb:I": "readStatusBar",
+		"kb:L": "repeat",
+		"kb:R": "shuffle",
+		"kb:M": "toggleMute",
+		"kb:[": "speedKey",
+		"kb:]": "speedKey",
+		"kb:=": "normalSpeed",
+		"kb:+": "speedKey",
+		"kb:-": "speedKey",
+		"kb:Tab": "moveToNextItem",
+		"kb:Shift+Tab": "moveToPreviousItem",
+		"kb:Control+RightArrow": "backAndForward",
+		"kb:Control+LeftArrow": "backAndForward",
+		"kb:Shift+RightArrow": "backAndForward",
+		"kb:Shift+LeftArrow": "backAndForward",
+		"kb:Alt+RightArrow": "backAndForward",
+		"kb:Alt+LeftArrow": "backAndForward",
+		"kb:Alt+Control+RightArrow": "backAndForward",
+		"kb:Alt+Control+LeftArrow": "backAndForward",
+		"kb:RightArrow": "backAndForward",
+		"kb:LeftArrow": "backAndForward",
+		"kb:upArrow": "sayVolume",
+		"kb:downArrow": "sayVolume",
+		"kb:enter": "doAction",
+		"kb:control+tab": "pushToFront",
+	}
+
+
+class VLC_pane(qt.LayeredPane):
+
+	def event_gainFocus(self):
+		if self.simpleParent and self.simpleParent.role == controlTypes.Role.PANEL:
+			# Return focus to main window when leaving anchored playlist pane
+			fg = api.getForegroundObject()
+			if hasattr(fg, "playbackControls"):
+				api.setFocusObject(fg)
+				if self.appModule.anchoredPlaylist:
+					self.appModule.anchoredPlaylist = False
+					if fg.name:
+						ui.message(fg.name)
+		elif self.name:
+			ui.message(self.name)
+			rGen = self.recursiveDescendants
+			timeout = time() + 0.10
+			while True:
+				if time() > timeout:
+					break
+				try:
+					if py3flag:
+						obj = rGen.__next__()
+					else:
+						obj = rGen.next()
+				except StopIteration:
+					break
+				if (
+					obj.name
+					and obj.role == controlTypes.Role.STATICTEXT
+					and controlTypes.State.INVISIBLE not in obj.states
+					and obj.next
+					and obj.next.role not in (
+						controlTypes.Role.EDITABLETEXT,
+						controlTypes.Role.COMBOBOX,
+						controlTypes.Role.SPINBUTTON,
+					)
+				):
+					ui.message(obj.name)
+
+	def event_focusEntered(self):
+		if self.simpleParent and self.simpleParent.role == controlTypes.Role.PANEL:
+			# Announces the anchored playlist
+			speakObject(self.simpleParent)
+			self.appModule.anchoredPlaylist = True
+
+
+class VLC_spinButton(IAccessible):
+
+	def event_gainFocus(self):
+		ui.message(self.value)
+
+	def event_valueChange(self):
+		ui.message(self.value)
+
+
+class VLC_mediaInfo(IAccessible):
+
+	def script_nextControl(self, gesture):
+		if self.role == controlTypes.Role.EDITABLETEXT and not self.next:
+			self.parent.getChild(1).doAction()
+		else:
+			gesture.send()
+
+	def script_previousControl(self, gesture):
+		if self.role == controlTypes.Role.EDITABLETEXT and not self.next:
+			self.simplePrevious.simplePrevious.doAction()
+		else:
+			gesture.send()
+
+	__gestures = {
+		"kb:Tab": "nextControl",
+		"kb:Shift+Tab": "previousControl",
+	}
+
+
+class VLC_AnchoredPlaylist(IAccessible):
+	pass
+
+
+class VLC_PlaylistItem(IAccessible):
+
+	def script_nextItem(self, gesture):
+		self.selectItem(self.simpleNext)
+
+	def script_previousItem(self, gesture):
+		self.selectItem(self.simplePrevious)
+
+	def selectItem(self, item):
+		if item and item.role == controlTypes.Role.LISTITEM:
+			item.scrollIntoView()
+			api.setNavigatorObject(item)
+			api.moveMouseToNVDAObject(item)
+			x, y = winUser.getCursorPos()
+			if api.getDesktopObject().objectFromPoint(x, y) == item:
+				winUser.mouse_event(winUser.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+				winUser.mouse_event(winUser.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+				item.setFocus()
+				api.setFocusObject(item)
+				if item.name:
+					ui.message(item.name)
+			else:
+				tones.beep(200, 20)
+
+	__gestures = {
+		"kb:downArrow": "nextItem",
+		"kb:upArrow": "previousItem",
+	}
+
+
+class VLC_StatusBar(IAccessible):
+	pass
+
+
+class VLC_EditableText(QTEditableText):
+
+	def initOverlayClass(self):
+		super(QTEditableText, self).initOverlayClass()
+		if self.language not in SpecialAlphanumeric:
+			# TRANSLATORS: Special alphanumeric characters in your local alphabet.
+			self.alphanumeric = printable[:62] + _("SpecialAlphanumericCharactersInYourLanguage")
+
+
+class VLCSettings(settingsDialogs.SettingsDialog):
+	# TRANSLATORS: Settings dialog title
+	title = _("VLC appModule settings")
+
+	def makeSettings(self, sizer):
+		# TRANSLATORS: Report time checkbox
+		self.reportTimeEnabled = wx.CheckBox(self, wx.NewId(), label=_("Announce elapsed time and volume"))
+		self.reportTimeEnabled.SetValue(config.conf['VLC']['reportTimeWhenTrackSlips'])
+		sizer.Add(self.reportTimeEnabled, border=10, flag=wx.BOTTOM)
+
+	def postInit(self):
+		self.reportTimeEnabled.SetFocus()
+
+	def onOk(self, evt):
+		config.conf['VLC']['reportTimeWhenTrackSlips'] = self.reportTimeEnabled.GetValue()
+		super(VLCSettings, self).onOk(evt)
+
+
+class VLCPanel(SettingsPanel):
+	# TRANSLATORS: Settings panel title
+	title = _("VLC")
+
+	def makeSettings(self, sizer):
+		# TRANSLATORS: Report time checkbox
+		self.reportTimeEnabled = wx.CheckBox(self, wx.NewId(), label=_("Announce elapsed time and volume"))
+		self.reportTimeEnabled.SetValue(config.conf['VLC']['reportTimeWhenTrackSlips'])
+		sizer.Add(self.reportTimeEnabled, border=10, flag=wx.BOTTOM)
+
+	def onSave(self):
+		config.conf['VLC']['reportTimeWhenTrackSlips'] = self.reportTimeEnabled.GetValue()
