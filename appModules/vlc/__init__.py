@@ -522,7 +522,7 @@ class AppModule(appModuleHandler.AppModule):
 		sleep(0.2)
 		fg = api.getForegroundObject()
 		if hasattr(fg, "isAnchoredPlaylistOpen"):
-			if fg.isAnchoredPlaylistOpen():
+			if fg.isAnchoredPlaylistOpen(forceCheck=True):
 				self.anchoredPlaylist = True
 				# TRANSLATORS: Announced when VLC anchored playlist is opened
 				ui.message(_("Playlist"))
@@ -674,6 +674,31 @@ class VLC_mainWindow(IAccessible):
 		info = ("%s %s" % (muteBtn.name or "", muteBtn.description or "")).lower()
 		return "unmute" in info
 
+	def _findShallowDescendant(self, root, targetRoles, maxDepth=3):
+		"""Fast bounded search (never descends into TREEVIEW/LIST items) to avoid heavy MSAA walks."""
+		queue = [(root, 0)]
+		while queue:
+			node, depth = queue.pop(0)
+			if depth >= maxDepth:
+				continue
+			try:
+				children = node.children
+			except Exception:
+				continue
+			for child in children:
+				try:
+					if controlTypes.State.INVISIBLE in child.states:
+						continue
+					role = child.role
+					if role in targetRoles:
+						return child
+					# Never recurse into trees/lists (which can hold hundreds of playlist tracks)
+					if role not in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST):
+						queue.append((child, depth + 1))
+				except Exception:
+					continue
+		return None
+
 	def getPlaylistPanel(self):
 		"""Returns the visible anchored playlist container inside the main window, or None."""
 		try:
@@ -682,21 +707,23 @@ class VLC_mainWindow(IAccessible):
 			pane = central.getChild(1)
 			if not pane or controlTypes.State.INVISIBLE in pane.states:
 				return None
-			for desc in pane.recursiveDescendants:
-				if controlTypes.State.INVISIBLE in desc.states:
-					continue
-				if desc.role in (
-					controlTypes.Role.TREEVIEW,
-					controlTypes.Role.LIST,
-					controlTypes.Role.EDITABLETEXT,
-				):
-					return pane
+			targetRoles = (
+				controlTypes.Role.TREEVIEW,
+				controlTypes.Role.LIST,
+				controlTypes.Role.EDITABLETEXT,
+			)
+			if self._findShallowDescendant(pane, targetRoles, maxDepth=3) is not None:
+				return pane
 		except Exception:
 			pass
 		return None
 
-	def isAnchoredPlaylistOpen(self):
-		return self.getPlaylistPanel() is not None
+	def isAnchoredPlaylistOpen(self, forceCheck=False):
+		if not forceCheck:
+			return bool(self.appModule.anchoredPlaylist)
+		isOpen = self.getPlaylistPanel() is not None
+		self.appModule.anchoredPlaylist = isOpen
+		return isOpen
 
 	def _get_anchoredPlaylist(self):
 		panel = self.getPlaylistPanel()
@@ -709,12 +736,9 @@ class VLC_mainWindow(IAccessible):
 				controlTypes.Role.SPLITBUTTON,
 			)
 			for targetRole in preferredRoles:
-				try:
-					for desc in panel.recursiveDescendants:
-						if desc.role == targetRole and controlTypes.State.INVISIBLE not in desc.states:
-							return desc
-				except Exception:
-					pass
+				found = self._findShallowDescendant(panel, (targetRole,), maxDepth=3)
+				if found is not None:
+					return found
 		try:
 			searchBox = self.getChild(2).getChild(1).getChild(2).getChild(2)
 			if searchBox.role == controlTypes.Role.EDITABLETEXT and controlTypes.State.INVISIBLE not in searchBox.states:
@@ -735,6 +759,10 @@ class VLC_mainWindow(IAccessible):
 	def event_gainFocus(self):
 		api.setForegroundObject(self)
 		self.description = ""
+		try:
+			self.isAnchoredPlaylistOpen(forceCheck=True)
+		except Exception:
+			pass
 		if not self.focusDialog():
 			# Announce the VLC window title when focusing back into VLC
 			# instead of speaking the currently selected playback control (e.g. Mute graphic)
@@ -849,15 +877,52 @@ class VLC_mainWindow(IAccessible):
 		# TRANSLATORS: As seen in the button Play/Pause of the interface
 		return _("Pause").lower() in info or "pause" in info
 
+	def getControlCheckbox(self, c):
+		"""Returns the toolbar checkbox object: c=1=Shuffle and c=2=Repeat."""
+		try:
+			return self.getChild(2).getChild(3).children[3:][-c]
+		except Exception:
+			return None
+
 	def isChecked(self, c):
 		"""Looks if checked: c=1=Shuffle and c=2=Repeat."""
-		obj = api.getForegroundObject()
-		try:
-			if controlTypes.State.CHECKED in obj.getChild(2).getChild(3).children[3:][-c].states:
-				return True
-		except Exception:
-			pass
+		btn = self.getControlCheckbox(c)
+		if btn:
+			try:
+				return controlTypes.State.CHECKED in btn.states
+			except Exception:
+				pass
 		return False
+
+	def _pollCheckboxChecked(self, btn, before, timeout=0.05):
+		"""Polls a checkbox's CHECKED state in 10ms ticks until it changes or timeout expires."""
+		if not btn:
+			sleep(0.02)
+			return before
+		deadline = time() + timeout
+		while time() < deadline:
+			sleep(0.01)
+			try:
+				now = controlTypes.State.CHECKED in btn.states
+			except Exception:
+				return before
+			if now != before:
+				return now
+		try:
+			return controlTypes.State.CHECKED in btn.states
+		except Exception:
+			return before
+
+	def _pollMuteDesc(self, muteBtn, wasUnmute, timeout=0.06):
+		"""Polls the Mute button description in 10ms ticks until it flips or timeout expires."""
+		if not muteBtn:
+			sleep(0.02)
+			return
+		deadline = time() + timeout
+		while time() < deadline:
+			sleep(0.01)
+			if self.isMuteUnmuteDesc(muteBtn) != wasUnmute:
+				return
 
 	def getLoopModeLabel(self, mode):
 		if mode == LOOP_ALL:
@@ -1044,12 +1109,14 @@ class VLC_mainWindow(IAccessible):
 				elif not fsBefore and not fsAfter:
 					ui.message(_("Full screen not available"))
 			else:
-				sleep(0.1)
 				if isLoopCtrl:
-					self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
+					after = self._pollCheckboxChecked(obj, loopBefore, timeout=0.05)
+					self.resolveAndSpeakLoopTransition(loopBefore, after)
 				elif isMuteCtrl:
+					self._pollMuteDesc(obj, muteWasUnmute, timeout=0.06)
 					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
 				else:
+					sleep(0.04)
 					for state in obj.states:
 						if state in controlTypes.stateLabels:
 							ui.message(controlTypes.stateLabels[state])
@@ -1069,12 +1136,12 @@ class VLC_mainWindow(IAccessible):
 						ui.message(_("Exited full screen"))
 					elif not fsBefore and not fsAfter:
 						ui.message(_("Full screen not available"))
-				else:
-					sleep(0.1)
-					if isLoopCtrl:
-						self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
-					elif isMuteCtrl:
-						self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+				elif isLoopCtrl:
+					after = self._pollCheckboxChecked(obj, loopBefore, timeout=0.05)
+					self.resolveAndSpeakLoopTransition(loopBefore, after)
+				elif isMuteCtrl:
+					self._pollMuteDesc(obj, muteWasUnmute, timeout=0.06)
+					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
 			else:
 				tones.beep(200, 50)
 		self.focusDialog()
@@ -1115,10 +1182,10 @@ class VLC_mainWindow(IAccessible):
 		if self.isAnchoredPlaylistOpen():
 			gesture.send()
 			return
-		before = self.isChecked(2)
+		btn = self.getControlCheckbox(2)
+		before = (controlTypes.State.CHECKED in btn.states) if btn else False
 		gesture.send()
-		sleep(0.15)
-		after = self.isChecked(2)
+		after = self._pollCheckboxChecked(btn, before, timeout=0.05)
 		self.resolveAndSpeakLoopTransition(before, after)
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_repeat.__doc__ = _("Cycles loop mode and announces Loop all, Loop one, or No loop.")
@@ -1127,13 +1194,12 @@ class VLC_mainWindow(IAccessible):
 		if self.isAnchoredPlaylistOpen():
 			gesture.send()
 			return
-		ui.message(_("Shuffle mode"))
+		btn = self.getControlCheckbox(1)
+		before = (controlTypes.State.CHECKED in btn.states) if btn else False
 		gesture.send()
-		sleep(0.15)
-		if self.isChecked(1):
-			ui.message(controlTypes.stateLabels[controlTypes.State.CHECKED])
-		else:
-			ui.message(_("unchecked"))
+		after = self._pollCheckboxChecked(btn, before, timeout=0.06)
+		stateText = controlTypes.stateLabels[controlTypes.State.CHECKED] if after else _("unchecked")
+		ui.message("%s %s" % (_("Shuffle mode"), stateText))
 
 	def script_toggleMute(self, gesture):
 		if self.isAnchoredPlaylistOpen():
@@ -1142,8 +1208,8 @@ class VLC_mainWindow(IAccessible):
 		muteBtn = self.getMuteButton()
 		wasUnmute = self.isMuteUnmuteDesc(muteBtn)
 		gesture.send()
-		sleep(0.1)
-		self.resolveAndSpeakMuteTransition(wasUnmute, self.getMuteButton())
+		self._pollMuteDesc(muteBtn, wasUnmute, timeout=0.06)
+		self.resolveAndSpeakMuteTransition(wasUnmute, muteBtn)
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_toggleMute.__doc__ = _("Toggles mute and announces Muted or Unmuted.")
 
@@ -1151,7 +1217,7 @@ class VLC_mainWindow(IAccessible):
 		gesture.send()
 		if self.isAnchoredPlaylistOpen():
 			return
-		sleep(0.05)
+		sleep(0.01)
 		speed = self.getStatusBarSpeed() or "1.00x"
 		self.appModule._lastSpeed = speed.lower()
 		ui.message(_("Normal speed: %s") % speed)
