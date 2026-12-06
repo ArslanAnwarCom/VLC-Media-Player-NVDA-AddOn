@@ -23,6 +23,7 @@ Enhanced accessibility add-on for **VLC Media Player 3.x** with **NVDA**, based 
 | `Shift+R` | Toggle Recording (`Recording started` / `Recording stopped`) |
 | `[` / `]` / `+` / `-` | Change playback speed and announce the new speed (`Speed: 1.25x`, etc.) |
 | `=` | Reset playback speed to normal and announce `Normal speed: 1.00x` |
+| `S` | Stop playback (`Stopped` / `Already stopped`) |
 | `F` / `F11` | Toggle full screen (`Full Screen is shown` / `Exited full screen`, or `Full screen not available` when no video is playing) |
 | `Control+L` | Toggle VLC Playlist view (announces `Playlist` / `Playlist closed` and switches cleanly to native Playlist navigation) |
 | `Control+Tab` | Bring layered VLC dialogs/panels or the anchored playlist to the front |

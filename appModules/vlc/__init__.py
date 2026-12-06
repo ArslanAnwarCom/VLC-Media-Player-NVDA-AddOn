@@ -464,6 +464,37 @@ class AppModule(appModuleHandler.AppModule):
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_toggleFullscreen.__doc__ = _("Toggles full screen mode and announces when full screen is shown, exited, or unavailable.")
 
+	def script_stopPlayback(self, gesture):
+		fgHwnd = winUser.getForegroundWindow()
+		wasFullscreen = bool(self._getFullscreenHwnd(fgHwnd, allowEnum=True))
+		if self._shouldBypassPlaybackHotkeys(wasFullscreen):
+			gesture.send()
+			return
+		hasActive = wasFullscreen
+		if not hasActive:
+			fg = api.getForegroundObject()
+			if fg:
+				try:
+					if hasattr(fg, "isPlaying") and fg.isPlaying():
+						hasActive = True
+					elif hasattr(fg, "getRawTime"):
+						rawTime = fg.getRawTime()
+						if any(ch.isdigit() for ch in rawTime):
+							hasActive = True
+				except Exception:
+					pass
+		gesture.send()
+		self._isFullscreen = False
+		self._isRecording = False
+		if hasActive:
+			# TRANSLATORS: Announced when VLC playback is stopped via S or Stop button
+			ui.message(_("Stopped"))
+		else:
+			# TRANSLATORS: Announced when pressing S while VLC is already stopped
+			ui.message(_("Already stopped"))
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_stopPlayback.__doc__ = _("Stops playback and announces Stopped or Already stopped.")
+
 	def script_leaveMenu(self, gesture):
 		fgHwnd = winUser.getForegroundWindow()
 		fsHwnd = self._getFullscreenHwnd(fgHwnd, allowEnum=True)
@@ -568,6 +599,7 @@ class AppModule(appModuleHandler.AppModule):
 		"kb:escape": "leaveMenu",
 		"kb:f": "toggleFullscreen",
 		"kb:F11": "toggleFullscreen",
+		"kb:s": "stopPlayback",
 		"kb:shift+r": "toggleRecord",
 		"kb:control+l": "togglePlaylist",
 		"kb:control+upArrow": "appVolumeControl",
@@ -1140,14 +1172,23 @@ class VLC_mainWindow(IAccessible):
 		isLoopCtrl = ("loop" in info or "repeat" in info)
 		isMuteCtrl = ("mute" in info)
 		isFullscreenCtrl = ("fullscreen" in info or "full screen" in info)
+		isStopCtrl = ("stop" in info and "loop" not in info)
 		fsHwnd = winUser.getForegroundWindow() if isFullscreenCtrl else None
 		fsBefore = self.appModule.isVlcFullscreen(fsHwnd) if isFullscreenCtrl else False
+		stopWasActive = False
+		if isStopCtrl:
+			stopWasActive = self.isPlaying() or any(ch.isdigit() for ch in self.getRawTime())
 
 		try:
 			if isLoopCtrl:
 				self.advanceAndSpeakLoop(obj, obj.doAction)
 			elif isMuteCtrl:
 				self.advanceAndSpeakMute(obj, obj.doAction)
+			elif isStopCtrl:
+				obj.doAction()
+				self.appModule._isFullscreen = False
+				self.appModule._isRecording = False
+				ui.message(_("Stopped") if stopWasActive else _("Already stopped"))
 			elif isFullscreenCtrl:
 				obj.doAction()
 				fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
@@ -1174,6 +1215,11 @@ class VLC_mainWindow(IAccessible):
 					self.advanceAndSpeakLoop(obj, self.mouseClick)
 				elif isMuteCtrl:
 					self.advanceAndSpeakMute(obj, self.mouseClick)
+				elif isStopCtrl:
+					self.mouseClick()
+					self.appModule._isFullscreen = False
+					self.appModule._isRecording = False
+					ui.message(_("Stopped") if stopWasActive else _("Already stopped"))
 				elif isFullscreenCtrl:
 					self.mouseClick()
 					fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
