@@ -1030,8 +1030,12 @@ class VLC_mainWindow(IAccessible):
 			and controlTypes.State.UNAVAILABLE not in item.states
 		]
 		if len(toolPaneItems) == 0:
-			# TRANSLATORS: Message when there are no playback controls visible on screen, or the addon can't find them.
-			ui.message(_("There are no controls available"))
+			if self.appModule.isVlcFullscreen(self.windowHandle):
+				# TRANSLATORS: Message when pressing Tab while VLC is in full screen and playback controls are hidden.
+				ui.message(_("No controls, exit full screen first"))
+			else:
+				# TRANSLATORS: Message when there are no playback controls visible on screen, or the addon can't find them.
+				ui.message(_("There are no controls available"))
 			return
 		if index >= len(toolPaneItems):
 			index = 0
