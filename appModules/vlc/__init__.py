@@ -209,6 +209,10 @@ class AppModule(appModuleHandler.AppModule):
 		self._isMuted = False
 		self._isFullscreen = False
 		self._loopMode = LOOP_NONE
+		self._lastLoopTime = 0.0
+		self._lastShuffleState = False
+		self._lastShuffleTime = 0.0
+		self._lastMuteTime = 0.0
 		self._lastSpeed = "1.00x"
 		self.embeddedWindows = {
 			# TRANSLATORS: Window or panel that contains the playlist when it is inside main window
@@ -880,7 +884,14 @@ class VLC_mainWindow(IAccessible):
 	def getControlCheckbox(self, c):
 		"""Returns the toolbar checkbox object: c=1=Shuffle and c=2=Repeat."""
 		try:
-			return self.getChild(2).getChild(3).children[3:][-c]
+			children = self.getChild(2).getChild(3).children
+			keywords = ("random", "shuffle") if c == 1 else ("loop", "repeat")
+			for ch in children:
+				if ch.role == controlTypes.Role.CHECKBOX:
+					info = ("%s %s" % (ch.name or "", ch.description or "")).lower()
+					if any(k in info for k in keywords):
+						return ch
+			return children[3:][-c]
 		except Exception:
 			return None
 
@@ -934,28 +945,61 @@ class VLC_mainWindow(IAccessible):
 		# TRANSLATORS: No loop mode
 		return _("No loop")
 
-	def resolveAndSpeakLoopTransition(self, before, after):
-		"""VLC cycles deterministically: No loop (Off) -> Loop all (On) -> Loop one (On) -> No loop (Off)."""
-		if not after:
-			self.appModule._loopMode = LOOP_NONE
-		elif not before and after:
-			self.appModule._loopMode = LOOP_ALL
-		else:
-			self.appModule._loopMode = LOOP_ONE
-		ui.message(self.getLoopModeLabel(self.appModule._loopMode))
+	def advanceAndSpeakLoop(self, btn, triggerFn):
+		"""Triggers loop toggle and accurately announces Loop all -> Loop one -> No loop with 0ms delay."""
+		now = time()
+		rapid = (now - self.appModule._lastLoopTime) < 0.30
+		beforeChecked = None
+		if btn and not rapid:
+			try:
+				beforeChecked = (controlTypes.State.CHECKED in btn.states)
+			except Exception:
+				beforeChecked = None
 
-	def resolveAndSpeakMuteTransition(self, wasUnmute, muteBtn):
-		if muteBtn:
-			nowUnmute = self.isMuteUnmuteDesc(muteBtn)
-			if nowUnmute:
-				self.appModule._isMuted = True
-			elif wasUnmute and not nowUnmute:
-				self.appModule._isMuted = False
-			else:
-				self.appModule._isMuted = not self.appModule._isMuted
+		triggerFn()
+		self.appModule._lastLoopTime = time()
+
+		if rapid or beforeChecked is None:
+			# Advance deterministically: No loop -> Loop all -> Loop one -> No loop
+			self.appModule._loopMode = (self.appModule._loopMode + 1) % 3
+			ui.message(self.getLoopModeLabel(self.appModule._loopMode))
+			return
+
+		if not beforeChecked:
+			# Was definitely No loop -> always becomes Loop all
+			self.appModule._loopMode = LOOP_ALL
+			ui.message(self.getLoopModeLabel(LOOP_ALL))
+			return
+
+		# beforeChecked is True: either Loop all or Loop one
+		if self.appModule._loopMode == LOOP_ALL:
+			self.appModule._loopMode = LOOP_ONE
+			ui.message(self.getLoopModeLabel(LOOP_ONE))
+		elif self.appModule._loopMode == LOOP_ONE:
+			self.appModule._loopMode = LOOP_NONE
+			ui.message(self.getLoopModeLabel(LOOP_NONE))
 		else:
-			self.appModule._isMuted = not self.appModule._isMuted
-		if self.appModule._isMuted:
+			# Loop was already enabled before NVDA tracked it: poll up to 180ms to see if it turns off
+			afterChecked = self._pollCheckboxChecked(btn, True, timeout=0.18)
+			if not afterChecked:
+				self.appModule._loopMode = LOOP_NONE
+			else:
+				self.appModule._loopMode = LOOP_ONE
+			ui.message(self.getLoopModeLabel(self.appModule._loopMode))
+
+	def advanceAndSpeakMute(self, muteBtn, triggerFn):
+		"""Triggers mute toggle and announces Muted/Unmuted immediately without MSAA lag."""
+		now = time()
+		rapid = (now - self.appModule._lastMuteTime) < 0.30
+		if muteBtn and not rapid:
+			wasMuted = self.isMuteUnmuteDesc(muteBtn)
+			nextMuted = not wasMuted
+		else:
+			nextMuted = not self.appModule._isMuted
+		triggerFn()
+		self.appModule._lastMuteTime = time()
+		self.appModule._isMuted = nextMuted
+		if nextMuted:
 			# TRANSLATORS: Message when VLC audio is muted
 			ui.message(_("Muted"))
 		else:
@@ -1092,14 +1136,16 @@ class VLC_mainWindow(IAccessible):
 		isLoopCtrl = ("loop" in info or "repeat" in info)
 		isMuteCtrl = ("mute" in info)
 		isFullscreenCtrl = ("fullscreen" in info or "full screen" in info)
-		loopBefore = (controlTypes.State.CHECKED in obj.states) if isLoopCtrl else False
-		muteWasUnmute = self.isMuteUnmuteDesc(obj) if isMuteCtrl else False
 		fsHwnd = winUser.getForegroundWindow() if isFullscreenCtrl else None
 		fsBefore = self.appModule.isVlcFullscreen(fsHwnd) if isFullscreenCtrl else False
 
 		try:
-			obj.doAction()
-			if isFullscreenCtrl:
+			if isLoopCtrl:
+				self.advanceAndSpeakLoop(obj, obj.doAction)
+			elif isMuteCtrl:
+				self.advanceAndSpeakMute(obj, obj.doAction)
+			elif isFullscreenCtrl:
+				obj.doAction()
 				fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
 				self.appModule._isFullscreen = fsAfter
 				if not fsBefore and fsAfter:
@@ -1109,25 +1155,23 @@ class VLC_mainWindow(IAccessible):
 				elif not fsBefore and not fsAfter:
 					ui.message(_("Full screen not available"))
 			else:
-				if isLoopCtrl:
-					after = self._pollCheckboxChecked(obj, loopBefore, timeout=0.05)
-					self.resolveAndSpeakLoopTransition(loopBefore, after)
-				elif isMuteCtrl:
-					self._pollMuteDesc(obj, muteWasUnmute, timeout=0.06)
-					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
-				else:
-					sleep(0.04)
-					for state in obj.states:
-						if state in controlTypes.stateLabels:
-							ui.message(controlTypes.stateLabels[state])
-					if obj.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED not in obj.states:
-						ui.message(_("unchecked"))
+				obj.doAction()
+				sleep(0.04)
+				for state in obj.states:
+					if state in controlTypes.stateLabels:
+						ui.message(controlTypes.stateLabels[state])
+				if obj.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED not in obj.states:
+					ui.message(_("unchecked"))
 		except Exception:
 			api.moveMouseToNVDAObject(obj)
 			x, y = winUser.getCursorPos()
 			if api.getDesktopObject().objectFromPoint(x, y) == obj:
-				self.mouseClick()
-				if isFullscreenCtrl:
+				if isLoopCtrl:
+					self.advanceAndSpeakLoop(obj, self.mouseClick)
+				elif isMuteCtrl:
+					self.advanceAndSpeakMute(obj, self.mouseClick)
+				elif isFullscreenCtrl:
+					self.mouseClick()
 					fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
 					self.appModule._isFullscreen = fsAfter
 					if not fsBefore and fsAfter:
@@ -1136,12 +1180,8 @@ class VLC_mainWindow(IAccessible):
 						ui.message(_("Exited full screen"))
 					elif not fsBefore and not fsAfter:
 						ui.message(_("Full screen not available"))
-				elif isLoopCtrl:
-					after = self._pollCheckboxChecked(obj, loopBefore, timeout=0.05)
-					self.resolveAndSpeakLoopTransition(loopBefore, after)
-				elif isMuteCtrl:
-					self._pollMuteDesc(obj, muteWasUnmute, timeout=0.06)
-					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+				else:
+					self.mouseClick()
 			else:
 				tones.beep(200, 50)
 		self.focusDialog()
@@ -1183,10 +1223,7 @@ class VLC_mainWindow(IAccessible):
 			gesture.send()
 			return
 		btn = self.getControlCheckbox(2)
-		before = (controlTypes.State.CHECKED in btn.states) if btn else False
-		gesture.send()
-		after = self._pollCheckboxChecked(btn, before, timeout=0.05)
-		self.resolveAndSpeakLoopTransition(before, after)
+		self.advanceAndSpeakLoop(btn, gesture.send)
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_repeat.__doc__ = _("Cycles loop mode and announces Loop all, Loop one, or No loop.")
 
@@ -1194,11 +1231,21 @@ class VLC_mainWindow(IAccessible):
 		if self.isAnchoredPlaylistOpen():
 			gesture.send()
 			return
+		now = time()
+		rapid = (now - self.appModule._lastShuffleTime) < 0.30
 		btn = self.getControlCheckbox(1)
-		before = (controlTypes.State.CHECKED in btn.states) if btn else False
+		if btn and not rapid:
+			try:
+				before = (controlTypes.State.CHECKED in btn.states)
+			except Exception:
+				before = self.appModule._lastShuffleState
+			nextState = not before
+		else:
+			nextState = not self.appModule._lastShuffleState
 		gesture.send()
-		after = self._pollCheckboxChecked(btn, before, timeout=0.06)
-		stateText = controlTypes.stateLabels[controlTypes.State.CHECKED] if after else _("unchecked")
+		self.appModule._lastShuffleTime = time()
+		self.appModule._lastShuffleState = nextState
+		stateText = controlTypes.stateLabels[controlTypes.State.CHECKED] if nextState else _("unchecked")
 		ui.message("%s %s" % (_("Shuffle mode"), stateText))
 
 	def script_toggleMute(self, gesture):
@@ -1206,10 +1253,7 @@ class VLC_mainWindow(IAccessible):
 			gesture.send()
 			return
 		muteBtn = self.getMuteButton()
-		wasUnmute = self.isMuteUnmuteDesc(muteBtn)
-		gesture.send()
-		self._pollMuteDesc(muteBtn, wasUnmute, timeout=0.06)
-		self.resolveAndSpeakMuteTransition(wasUnmute, muteBtn)
+		self.advanceAndSpeakMute(muteBtn, gesture.send)
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_toggleMute.__doc__ = _("Toggles mute and announces Muted or Unmuted.")
 
