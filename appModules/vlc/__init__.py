@@ -139,17 +139,17 @@ def isHwndFullscreen(hwnd):
 		return False
 
 
-def isProcessFullscreen(pid):
-	"""Returns True if any visible top-level window belonging to pid is currently fullscreen."""
+def findProcessFullscreenHwnd(pid):
+	"""Returns the HWND of any visible fullscreen top-level window belonging to pid, or 0."""
 	if not pid:
-		return False
-	found = [False]
+		return 0
+	found = [0]
 
 	def _enumCb(hwnd, lParam):
 		procId = wintypes.DWORD()
 		_user32.GetWindowThreadProcessId(hwnd, ctypes.byref(procId))
 		if procId.value == pid and isHwndFullscreen(hwnd):
-			found[0] = True
+			found[0] = hwnd
 			return False
 		return True
 
@@ -159,6 +159,11 @@ def isProcessFullscreen(pid):
 	except Exception:
 		pass
 	return found[0]
+
+
+def isProcessFullscreen(pid):
+	"""Returns True if any visible top-level window belonging to pid is currently fullscreen."""
+	return bool(findProcessFullscreenHwnd(pid))
 
 
 def stripHtmlTags(text):
@@ -372,28 +377,39 @@ class AppModule(appModuleHandler.AppModule):
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_toggleVerbosity.__doc__ = _("Toggle verbosity: if enabled, it will announce the elapsed time and volume")
 
-	def isVlcFullscreen(self):
-		"""Checks whether VLC currently has a fullscreen window active."""
+	def _getFullscreenHwnd(self, hintHwnd=None, allowEnum=True):
+		"""Fast Win32-only lookup for VLC's active fullscreen HWND (0 if not fullscreen)."""
 		try:
-			fg = api.getForegroundObject()
-			if fg and fg.windowHandle and isHwndFullscreen(fg.windowHandle):
-				return True
+			hwnd = hintHwnd or winUser.getForegroundWindow()
+			if hwnd and isHwndFullscreen(hwnd):
+				return hwnd
+			fgHwnd = winUser.getForegroundWindow()
+			if fgHwnd and fgHwnd != hwnd and isHwndFullscreen(fgHwnd):
+				return fgHwnd
 		except Exception:
 			pass
-		return isProcessFullscreen(self.processID)
+		if allowEnum:
+			return findProcessFullscreenHwnd(self.processID)
+		return 0
 
-	def _waitForFullscreenChange(self, wasFullscreen, timeout=0.35):
-		"""Polls briefly until VLC's fullscreen state changes or timeout expires."""
+	def isVlcFullscreen(self, hintHwnd=None):
+		"""Fast Win32-only check for whether VLC currently has a fullscreen window active."""
+		return bool(self._getFullscreenHwnd(hintHwnd, allowEnum=True))
+
+	def _waitForFullscreenChange(self, wasFullscreen, watchHwnd=None, timeout=0.15):
+		"""Polls rapidly (10ms ticks, direct Win32 HWND check — no MSAA or EnumWindows in loop)."""
 		deadline = time() + timeout
 		while time() < deadline:
-			sleep(0.05)
-			now = self.isVlcFullscreen()
+			sleep(0.01)
+			now = bool(self._getFullscreenHwnd(watchHwnd, allowEnum=False))
 			if now != wasFullscreen:
 				return now
-		return self.isVlcFullscreen()
+		return bool(self._getFullscreenHwnd(watchHwnd, allowEnum=True))
 
-	def _shouldBypassPlaybackHotkeys(self):
-		"""Returns True when focus is in a text box, menu, dialog, or anchored playlist."""
+	def _shouldBypassPlaybackHotkeys(self, wasFullscreen=False):
+		"""Fast check: returns True when focus is in a text box, menu, dialog, or anchored playlist."""
+		if wasFullscreen:
+			return False
 		focused = api.getFocusObject()
 		if focused and focused.role in (
 			controlTypes.Role.EDITABLETEXT,
@@ -405,21 +421,32 @@ class AppModule(appModuleHandler.AppModule):
 			controlTypes.Role.TREEVIEWITEM,
 		):
 			return True
+		if self.anchoredPlaylist:
+			return True
 		fg = api.getForegroundObject()
-		if fg:
-			if fg.role == controlTypes.Role.DIALOG or isinstance(fg, VLC_Dialog):
-				return True
-			if hasattr(fg, "isAnchoredPlaylistOpen") and fg.isAnchoredPlaylistOpen():
-				return True
+		if fg and (fg.role == controlTypes.Role.DIALOG or isinstance(fg, VLC_Dialog)):
+			return True
 		return False
 
 	def script_toggleFullscreen(self, gesture):
-		if self._shouldBypassPlaybackHotkeys():
+		fgHwnd = winUser.getForegroundWindow()
+		fsHwnd = self._getFullscreenHwnd(fgHwnd, allowEnum=True)
+		wasFullscreen = bool(fsHwnd)
+		if self._shouldBypassPlaybackHotkeys(wasFullscreen):
 			gesture.send()
 			return
-		wasFullscreen = self.isVlcFullscreen()
+		# Fast-path: pressing F (not F11) when no media is loaded can never enter video fullscreen
+		mainKey = getattr(gesture, "mainKeyName", "").lower()
+		if not wasFullscreen and mainKey == "f":
+			fg = api.getForegroundObject()
+			if fg and hasattr(fg, "getTrackTitle") and not fg.getTrackTitle():
+				gesture.send()
+				self._isFullscreen = False
+				# TRANSLATORS: Announced when pressing F while no video is playing and fullscreen cannot activate
+				ui.message(_("Full screen not available"))
+				return
 		gesture.send()
-		isNowFullscreen = self._waitForFullscreenChange(wasFullscreen)
+		isNowFullscreen = self._waitForFullscreenChange(wasFullscreen, fsHwnd or fgHwnd)
 		self._isFullscreen = isNowFullscreen
 		if not wasFullscreen and isNowFullscreen:
 			# TRANSLATORS: Announced when VLC enters fullscreen mode
@@ -434,10 +461,12 @@ class AppModule(appModuleHandler.AppModule):
 	script_toggleFullscreen.__doc__ = _("Toggles full screen mode and announces when full screen is shown, exited, or unavailable.")
 
 	def script_leaveMenu(self, gesture):
-		wasFullscreen = self.isVlcFullscreen()
+		fgHwnd = winUser.getForegroundWindow()
+		fsHwnd = self._getFullscreenHwnd(fgHwnd, allowEnum=True)
+		wasFullscreen = bool(fsHwnd)
 		gesture.send()
 		if wasFullscreen:
-			isNowFullscreen = self._waitForFullscreenChange(True)
+			isNowFullscreen = self._waitForFullscreenChange(True, fsHwnd)
 			if not isNowFullscreen:
 				self._isFullscreen = False
 				# TRANSLATORS: Announced when VLC exits fullscreen mode
@@ -1000,17 +1029,13 @@ class VLC_mainWindow(IAccessible):
 		isFullscreenCtrl = ("fullscreen" in info or "full screen" in info)
 		loopBefore = (controlTypes.State.CHECKED in obj.states) if isLoopCtrl else False
 		muteWasUnmute = self.isMuteUnmuteDesc(obj) if isMuteCtrl else False
-		fsBefore = self.appModule.isVlcFullscreen() if isFullscreenCtrl else False
+		fsHwnd = winUser.getForegroundWindow() if isFullscreenCtrl else None
+		fsBefore = self.appModule.isVlcFullscreen(fsHwnd) if isFullscreenCtrl else False
 
 		try:
 			obj.doAction()
-			sleep(0.1)
-			if isLoopCtrl:
-				self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
-			elif isMuteCtrl:
-				self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
-			elif isFullscreenCtrl:
-				fsAfter = self.appModule._waitForFullscreenChange(fsBefore)
+			if isFullscreenCtrl:
+				fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
 				self.appModule._isFullscreen = fsAfter
 				if not fsBefore and fsAfter:
 					ui.message(_("Full Screen is shown"))
@@ -1019,23 +1044,24 @@ class VLC_mainWindow(IAccessible):
 				elif not fsBefore and not fsAfter:
 					ui.message(_("Full screen not available"))
 			else:
-				for state in obj.states:
-					if state in controlTypes.stateLabels:
-						ui.message(controlTypes.stateLabels[state])
-				if obj.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED not in obj.states:
-					ui.message(_("unchecked"))
-		except Exception:
-			api.moveMouseToNVDAObject(obj)
-			x, y = winUser.getCursorPos()
-			if api.getDesktopObject().objectFromPoint(x, y) == obj:
-				self.mouseClick()
 				sleep(0.1)
 				if isLoopCtrl:
 					self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
 				elif isMuteCtrl:
 					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
-				elif isFullscreenCtrl:
-					fsAfter = self.appModule._waitForFullscreenChange(fsBefore)
+				else:
+					for state in obj.states:
+						if state in controlTypes.stateLabels:
+							ui.message(controlTypes.stateLabels[state])
+					if obj.role == controlTypes.Role.CHECKBOX and controlTypes.State.CHECKED not in obj.states:
+						ui.message(_("unchecked"))
+		except Exception:
+			api.moveMouseToNVDAObject(obj)
+			x, y = winUser.getCursorPos()
+			if api.getDesktopObject().objectFromPoint(x, y) == obj:
+				self.mouseClick()
+				if isFullscreenCtrl:
+					fsAfter = self.appModule._waitForFullscreenChange(fsBefore, fsHwnd)
 					self.appModule._isFullscreen = fsAfter
 					if not fsBefore and fsAfter:
 						ui.message(_("Full Screen is shown"))
@@ -1043,6 +1069,12 @@ class VLC_mainWindow(IAccessible):
 						ui.message(_("Exited full screen"))
 					elif not fsBefore and not fsAfter:
 						ui.message(_("Full screen not available"))
+				else:
+					sleep(0.1)
+					if isLoopCtrl:
+						self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
+					elif isMuteCtrl:
+						self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
 			else:
 				tones.beep(200, 50)
 		self.focusDialog()
