@@ -22,6 +22,8 @@ if not hasattr(controlTypes, "State"):
 	[(x.split("STATE_")[1], getattr(controlTypes, x)) for x in dir(controlTypes) if x.startswith("STATE_")])))
 # End of compatibility fixes
 import api
+import ctypes
+from ctypes import wintypes
 import winUser
 import ui
 import globalVars
@@ -71,6 +73,93 @@ LOOP_NONE = 0
 LOOP_ALL = 1
 LOOP_ONE = 2
 
+# Win32 constants for fullscreen window detection
+_GWL_STYLE = -16
+_WS_CAPTION = 0x00C00000
+_MONITOR_DEFAULTTONEAREST = 2
+
+
+class _MONITORINFO(ctypes.Structure):
+	_fields_ = [
+		("cbSize", wintypes.DWORD),
+		("rcMonitor", wintypes.RECT),
+		("rcWork", wintypes.RECT),
+		("dwFlags", wintypes.DWORD),
+	]
+
+
+_user32 = ctypes.windll.user32
+_WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
+_user32.IsWindowVisible.argtypes = [wintypes.HWND]
+_user32.IsWindowVisible.restype = wintypes.BOOL
+_user32.GetWindowLongW.argtypes = [wintypes.HWND, ctypes.c_int]
+_user32.GetWindowLongW.restype = ctypes.c_long
+_user32.GetWindowRect.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.RECT)]
+_user32.GetWindowRect.restype = wintypes.BOOL
+_user32.MonitorFromWindow.argtypes = [wintypes.HWND, wintypes.DWORD]
+_user32.MonitorFromWindow.restype = wintypes.HMONITOR
+_user32.GetMonitorInfoW.argtypes = [wintypes.HMONITOR, ctypes.POINTER(_MONITORINFO)]
+_user32.GetMonitorInfoW.restype = wintypes.BOOL
+_user32.GetWindowThreadProcessId.argtypes = [wintypes.HWND, ctypes.POINTER(wintypes.DWORD)]
+_user32.GetWindowThreadProcessId.restype = wintypes.DWORD
+_user32.EnumWindows.argtypes = [_WNDENUMPROC, wintypes.LPARAM]
+_user32.EnumWindows.restype = wintypes.BOOL
+
+
+def isHwndFullscreen(hwnd):
+	"""Returns True when a visible top-level window covers its entire monitor without a title bar."""
+	if not hwnd:
+		return False
+	try:
+		if not _user32.IsWindowVisible(hwnd):
+			return False
+		style = _user32.GetWindowLongW(hwnd, _GWL_STYLE)
+		if (style & _WS_CAPTION) == _WS_CAPTION:
+			return False
+		wRect = wintypes.RECT()
+		if not _user32.GetWindowRect(hwnd, ctypes.byref(wRect)):
+			return False
+		if (wRect.right - wRect.left) <= 0 or (wRect.bottom - wRect.top) <= 0:
+			return False
+		hMon = _user32.MonitorFromWindow(hwnd, _MONITOR_DEFAULTTONEAREST)
+		if not hMon:
+			return False
+		mi = _MONITORINFO()
+		mi.cbSize = ctypes.sizeof(_MONITORINFO)
+		if not _user32.GetMonitorInfoW(hMon, ctypes.byref(mi)):
+			return False
+		mRect = mi.rcMonitor
+		return (
+			wRect.left <= mRect.left + 2
+			and wRect.top <= mRect.top + 2
+			and wRect.right >= mRect.right - 2
+			and wRect.bottom >= mRect.bottom - 2
+		)
+	except Exception:
+		return False
+
+
+def isProcessFullscreen(pid):
+	"""Returns True if any visible top-level window belonging to pid is currently fullscreen."""
+	if not pid:
+		return False
+	found = [False]
+
+	def _enumCb(hwnd, lParam):
+		procId = wintypes.DWORD()
+		_user32.GetWindowThreadProcessId(hwnd, ctypes.byref(procId))
+		if procId.value == pid and isHwndFullscreen(hwnd):
+			found[0] = True
+			return False
+		return True
+
+	try:
+		cb = _WNDENUMPROC(_enumCb)
+		_user32.EnumWindows(cb, 0)
+	except Exception:
+		pass
+	return found[0]
+
 
 def stripHtmlTags(text):
 	"""Removes <style>...</style> blocks and HTML tags from VLC Qt5 descriptions."""
@@ -113,6 +202,7 @@ class AppModule(appModuleHandler.AppModule):
 		self.anchoredPlaylist = False
 		self._isRecording = False
 		self._isMuted = False
+		self._isFullscreen = False
 		self._loopMode = LOOP_NONE
 		self._lastSpeed = "1.00x"
 		self.embeddedWindows = {
@@ -282,8 +372,77 @@ class AppModule(appModuleHandler.AppModule):
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_toggleVerbosity.__doc__ = _("Toggle verbosity: if enabled, it will announce the elapsed time and volume")
 
-	def script_leaveMenu(self, gesture):
+	def isVlcFullscreen(self):
+		"""Checks whether VLC currently has a fullscreen window active."""
+		try:
+			fg = api.getForegroundObject()
+			if fg and fg.windowHandle and isHwndFullscreen(fg.windowHandle):
+				return True
+		except Exception:
+			pass
+		return isProcessFullscreen(self.processID)
+
+	def _waitForFullscreenChange(self, wasFullscreen, timeout=0.35):
+		"""Polls briefly until VLC's fullscreen state changes or timeout expires."""
+		deadline = time() + timeout
+		while time() < deadline:
+			sleep(0.05)
+			now = self.isVlcFullscreen()
+			if now != wasFullscreen:
+				return now
+		return self.isVlcFullscreen()
+
+	def _shouldBypassPlaybackHotkeys(self):
+		"""Returns True when focus is in a text box, menu, dialog, or anchored playlist."""
+		focused = api.getFocusObject()
+		if focused and focused.role in (
+			controlTypes.Role.EDITABLETEXT,
+			controlTypes.Role.DOCUMENT,
+			controlTypes.Role.COMBOBOX,
+			controlTypes.Role.MENUITEM,
+			controlTypes.Role.POPUPMENU,
+			controlTypes.Role.LISTITEM,
+			controlTypes.Role.TREEVIEWITEM,
+		):
+			return True
+		fg = api.getForegroundObject()
+		if fg:
+			if fg.role == controlTypes.Role.DIALOG or isinstance(fg, VLC_Dialog):
+				return True
+			if hasattr(fg, "isAnchoredPlaylistOpen") and fg.isAnchoredPlaylistOpen():
+				return True
+		return False
+
+	def script_toggleFullscreen(self, gesture):
+		if self._shouldBypassPlaybackHotkeys():
+			gesture.send()
+			return
+		wasFullscreen = self.isVlcFullscreen()
 		gesture.send()
+		isNowFullscreen = self._waitForFullscreenChange(wasFullscreen)
+		self._isFullscreen = isNowFullscreen
+		if not wasFullscreen and isNowFullscreen:
+			# TRANSLATORS: Announced when VLC enters fullscreen mode
+			ui.message(_("Full Screen is shown"))
+		elif wasFullscreen and not isNowFullscreen:
+			# TRANSLATORS: Announced when VLC exits fullscreen mode
+			ui.message(_("Exited full screen"))
+		elif not wasFullscreen and not isNowFullscreen:
+			# TRANSLATORS: Announced when pressing F while no video is playing and fullscreen cannot activate
+			ui.message(_("Full screen not available"))
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_toggleFullscreen.__doc__ = _("Toggles full screen mode and announces when full screen is shown, exited, or unavailable.")
+
+	def script_leaveMenu(self, gesture):
+		wasFullscreen = self.isVlcFullscreen()
+		gesture.send()
+		if wasFullscreen:
+			isNowFullscreen = self._waitForFullscreenChange(True)
+			if not isNowFullscreen:
+				self._isFullscreen = False
+				# TRANSLATORS: Announced when VLC exits fullscreen mode
+				ui.message(_("Exited full screen"))
+				return
 		fg = api.getForegroundObject()
 		focused = api.getFocusObject()
 		# A menuitem from VLC_mainWindow that should let go the focus but keeps it
@@ -374,6 +533,8 @@ class AppModule(appModuleHandler.AppModule):
 	__gestures = {
 		"kb:NVDA+F5": "controlPaneToForeground",
 		"kb:escape": "leaveMenu",
+		"kb:f": "toggleFullscreen",
+		"kb:F11": "toggleFullscreen",
 		"kb:shift+r": "toggleRecord",
 		"kb:control+l": "togglePlaylist",
 		"kb:control+upArrow": "appVolumeControl",
@@ -836,8 +997,10 @@ class VLC_mainWindow(IAccessible):
 		info = ("%s %s" % (obj.name or "", obj.description or "")).lower()
 		isLoopCtrl = ("loop" in info or "repeat" in info)
 		isMuteCtrl = ("mute" in info)
+		isFullscreenCtrl = ("fullscreen" in info or "full screen" in info)
 		loopBefore = (controlTypes.State.CHECKED in obj.states) if isLoopCtrl else False
 		muteWasUnmute = self.isMuteUnmuteDesc(obj) if isMuteCtrl else False
+		fsBefore = self.appModule.isVlcFullscreen() if isFullscreenCtrl else False
 
 		try:
 			obj.doAction()
@@ -846,6 +1009,15 @@ class VLC_mainWindow(IAccessible):
 				self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
 			elif isMuteCtrl:
 				self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+			elif isFullscreenCtrl:
+				fsAfter = self.appModule._waitForFullscreenChange(fsBefore)
+				self.appModule._isFullscreen = fsAfter
+				if not fsBefore and fsAfter:
+					ui.message(_("Full Screen is shown"))
+				elif fsBefore and not fsAfter:
+					ui.message(_("Exited full screen"))
+				elif not fsBefore and not fsAfter:
+					ui.message(_("Full screen not available"))
 			else:
 				for state in obj.states:
 					if state in controlTypes.stateLabels:
@@ -862,6 +1034,15 @@ class VLC_mainWindow(IAccessible):
 					self.resolveAndSpeakLoopTransition(loopBefore, controlTypes.State.CHECKED in obj.states)
 				elif isMuteCtrl:
 					self.resolveAndSpeakMuteTransition(muteWasUnmute, obj)
+				elif isFullscreenCtrl:
+					fsAfter = self.appModule._waitForFullscreenChange(fsBefore)
+					self.appModule._isFullscreen = fsAfter
+					if not fsBefore and fsAfter:
+						ui.message(_("Full Screen is shown"))
+					elif fsBefore and not fsAfter:
+						ui.message(_("Exited full screen"))
+					elif not fsBefore and not fsAfter:
+						ui.message(_("Full screen not available"))
 			else:
 				tones.beep(200, 50)
 		self.focusDialog()
