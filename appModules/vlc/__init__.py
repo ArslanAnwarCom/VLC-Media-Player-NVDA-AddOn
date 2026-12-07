@@ -8,6 +8,18 @@
 # window title on focus, and Ctrl+L playlist mode) by Arslan Anwar.
 
 from .py3compatibility import *
+from .playlistDrag import (
+	getPlaylistRows,
+	getRowCellsOnSameRow,
+	getRowIndexForItem,
+	getRowTitle,
+	getRowTitleAndDuration,
+	getTrackContainerForItem,
+	isInSourcesSidebar,
+	isPlaylistTrackContainer,
+	moveMultipleRows,
+	sendPlainArrowKey,
+)
 import appModuleHandler
 import addonHandler
 from NVDAObjects.IAccessible import IAccessible, qt
@@ -214,6 +226,11 @@ class AppModule(appModuleHandler.AppModule):
 		self._lastShuffleTime = 0.0
 		self._lastMuteTime = 0.0
 		self._lastSpeed = "1.00x"
+		self._plSelectedRows = set()
+		self._plSelectionAnchor = None
+		self._plCutRows = []
+		self._plCutNames = []
+		self._plTreeHwnd = 0
 		self.embeddedWindows = {
 			# TRANSLATORS: Window or panel that contains the playlist when it is inside main window
 			u'PlaylistWidgetClassWindow': _("Playlist")
@@ -230,6 +247,13 @@ class AppModule(appModuleHandler.AppModule):
 				self.prefsMenu.RemoveItem(self.VLCSettingsItem)
 		except Exception:
 			pass
+
+	def resetPlaylistSelection(self):
+		self._plSelectedRows.clear()
+		self._plSelectionAnchor = None
+		self._plCutRows = []
+		self._plCutNames = []
+		self._plTreeHwnd = 0
 
 	def onVLCMenu(self, evt):
 		gui.mainFrame._popupSettingsDialog(VLCSettings)
@@ -286,8 +310,17 @@ class AppModule(appModuleHandler.AppModule):
 			clsList.insert(0, VLC_spinButton)
 		if obj.role == controlTypes.Role.DIALOG and (obj.windowClassName == u'Qt5QWindowToolSaveBits' or obj.windowClassName == u'Qt5QWindowIcon'):
 			clsList.insert(0, VLC_Dialog)
-		if obj.role == controlTypes.Role.LISTITEM and obj.windowText == u'StandardPLPanelClassWindow':
-			clsList.insert(0, VLC_PlaylistItem)
+		# IMPORTANT: Never access obj.children or obj.parent.children inside chooseNVDAObjectOverlayClasses
+		# (doing so causes infinite TREEVIEW <-> TREEVIEWITEM recursion and freezes NVDA!).
+		if obj.role in (
+			controlTypes.Role.TREEVIEWITEM,
+			controlTypes.Role.LISTITEM,
+			controlTypes.Role.TABLECELL,
+			controlTypes.Role.TABLEROW,
+		):
+			clsList.insert(0, VLC_PlaylistTrackItem)
+		elif obj.role in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST, controlTypes.Role.TABLE):
+			clsList.insert(0, VLC_PlaylistTree)
 		if obj.role == controlTypes.Role.EDITABLETEXT and obj.parent.__class__ == VLC_pane:
 			clsList.insert(0, VLC_EditableText)
 
@@ -496,6 +529,19 @@ class AppModule(appModuleHandler.AppModule):
 	script_stopPlayback.__doc__ = _("Stops playback and announces Stopped or Already stopped.")
 
 	def script_leaveMenu(self, gesture):
+		if self._plCutRows:
+			self._plCutRows = []
+			self._plCutNames = []
+			# TRANSLATORS: Announced when Escape cancels a pending playlist cut operation
+			ui.message(_("Cut cancelled"))
+			return
+		focused = api.getFocusObject()
+		if self._plSelectedRows and getTrackContainerForItem(focused) is not None:
+			self._plSelectedRows.clear()
+			self._plSelectionAnchor = None
+			# TRANSLATORS: Announced when Escape clears playlist multi-selection
+			ui.message(_("Selection cleared"))
+			return
 		fgHwnd = winUser.getForegroundWindow()
 		fsHwnd = self._getFullscreenHwnd(fgHwnd, allowEnum=True)
 		wasFullscreen = bool(fsHwnd)
@@ -575,16 +621,253 @@ class AppModule(appModuleHandler.AppModule):
 							pass
 			else:
 				self.anchoredPlaylist = False
+				self.resetPlaylistSelection()
 				# TRANSLATORS: Announced when VLC anchored playlist is closed
 				ui.message(_("Playlist closed"))
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_togglePlaylist.__doc__ = _("Toggles VLC Playlist view and announces whether it opened or closed.")
+
+	def _getPlaylistContext(self):
+		"""Returns (tree, rows, currentIdx, inSidebar) for the currently focused object."""
+		focused = api.getFocusObject()
+		if not focused or focused.role in (
+			controlTypes.Role.EDITABLETEXT,
+			controlTypes.Role.DOCUMENT,
+			controlTypes.Role.COMBOBOX,
+			controlTypes.Role.MENUITEM,
+			controlTypes.Role.POPUPMENU,
+		):
+			return (None, [], -1, False)
+		if isInSourcesSidebar(focused):
+			return (None, [], -1, True)
+		tree = getTrackContainerForItem(focused)
+		if not tree:
+			return (None, [], -1, False)
+		hwnd = getattr(tree, "windowHandle", 0) or 0
+		if hwnd and self._plTreeHwnd and hwnd != self._plTreeHwnd:
+			self.resetPlaylistSelection()
+		if hwnd:
+			self._plTreeHwnd = hwnd
+		rows = getPlaylistRows(tree, focusedItem=focused)
+		idx = getRowIndexForItem(tree, focused, rows) if rows else -1
+		return (tree, rows, idx, False)
+
+	def script_playlistToggleSelect(self, gesture):
+		tree, rows, idx, inSidebar = self._getPlaylistContext()
+		if inSidebar:
+			ui.message(_("Move to the playlist tracks list to select tracks"))
+			return
+		if not tree:
+			if self.anchoredPlaylist:
+				focused = api.getFocusObject()
+				try:
+					from logHandler import log
+					log.info(
+						"VLC playlist Ctrl+Space: focus role=%r name=%r parentRole=%r",
+						getattr(focused, "role", None),
+						getattr(focused, "name", None),
+						getattr(getattr(focused, "parent", None), "role", None),
+					)
+				except Exception:
+					pass
+				ui.message(_("Focus the playlist tracks list first"))
+				return
+			gesture.send()
+			return
+		if idx < 0 or idx >= len(rows):
+			ui.message(_("No track focused"))
+			return
+		title, _dur = getRowTitleAndDuration(rows[idx])
+		sel = self._plSelectedRows
+		if idx in sel:
+			sel.remove(idx)
+			count = len(sel)
+			if count > 1:
+				ui.message(_("Unselected {title}, {count} items selected").format(title=title, count=count))
+			elif count == 1:
+				ui.message(_("Unselected {title}, 1 item selected").format(title=title))
+			else:
+				ui.message(_("Unselected {title}").format(title=title))
+		else:
+			sel.add(idx)
+			self._plSelectionAnchor = idx
+			count = len(sel)
+			if count > 1:
+				ui.message(_("Selected {title}, {count} items selected").format(title=title, count=count))
+			else:
+				ui.message(_("Selected {title}").format(title=title))
+	script_playlistToggleSelect.__doc__ = _("Toggles selection of the focused track in the VLC playlist.")
+
+	def script_playlistSelectDown(self, gesture):
+		tree, rows, idx, inSidebar = self._getPlaylistContext()
+		if not tree or inSidebar:
+			gesture.send()
+			return
+		if not rows:
+			sendPlainArrowKey(down=True)
+			return
+		if idx >= 0:
+			if self._plSelectionAnchor is None:
+				self._plSelectionAnchor = idx
+			self._plSelectedRows.add(idx)
+		nextIdx = idx + 1
+		sendPlainArrowKey(down=True)
+		if 0 <= nextIdx < len(rows):
+			self._plSelectedRows.add(nextIdx)
+			title, _dur = getRowTitleAndDuration(rows[nextIdx])
+			ui.message(_("Selected {title}, {count} selected").format(title=title, count=len(self._plSelectedRows)))
+	script_playlistSelectDown.__doc__ = _("Selects the next track in the VLC playlist.")
+
+	def script_playlistSelectUp(self, gesture):
+		tree, rows, idx, inSidebar = self._getPlaylistContext()
+		if not tree or inSidebar:
+			gesture.send()
+			return
+		if not rows:
+			sendPlainArrowKey(down=False)
+			return
+		if idx >= 0:
+			if self._plSelectionAnchor is None:
+				self._plSelectionAnchor = idx
+			self._plSelectedRows.add(idx)
+		nextIdx = idx - 1
+		sendPlainArrowKey(down=False)
+		if 0 <= nextIdx < len(rows):
+			self._plSelectedRows.add(nextIdx)
+			title, _dur = getRowTitleAndDuration(rows[nextIdx])
+			ui.message(_("Selected {title}, {count} selected").format(title=title, count=len(self._plSelectedRows)))
+	script_playlistSelectUp.__doc__ = _("Selects the previous track in the VLC playlist.")
+
+	def script_playlistSelectAll(self, gesture):
+		tree, rows, _idx, inSidebar = self._getPlaylistContext()
+		if not tree or inSidebar:
+			gesture.send()
+			return
+		if not rows:
+			ui.message(_("Playlist is empty"))
+			return
+		self._plSelectedRows = set(range(len(rows)))
+		self._plSelectionAnchor = 0
+		ui.message(_("Selected all %d items") % len(rows))
+	script_playlistSelectAll.__doc__ = _("Selects all tracks in the VLC playlist.")
+
+	def script_playlistCut(self, gesture):
+		tree, rows, idx, inSidebar = self._getPlaylistContext()
+		if inSidebar:
+			ui.message(_("Move to the playlist tracks list to cut tracks"))
+			return
+		if not tree:
+			if self.anchoredPlaylist and "shift" in getattr(gesture, "modifierNames", ()):
+				ui.message(_("Focus the playlist tracks list first"))
+				return
+			gesture.send()
+			return
+		if not rows:
+			ui.message(_("Playlist is empty"))
+			return
+		validSel = sorted(r for r in self._plSelectedRows if 0 <= r < len(rows))
+		if validSel:
+			cutRows = validSel
+		elif 0 <= idx < len(rows):
+			cutRows = [idx]
+		else:
+			ui.message(_("No track focused"))
+			return
+		cutNames = [getRowTitleAndDuration(rows[r])[0] for r in cutRows]
+		self._plCutRows = cutRows
+		self._plCutNames = cutNames
+		if len(cutRows) == 1:
+			# TRANSLATORS: Announced when cutting a single playlist track to move
+			ui.message(_("Cut %s, ready to move") % (cutNames[0] or _("1 item")))
+		else:
+			# TRANSLATORS: Announced when cutting multiple playlist tracks to move
+			ui.message(_("Cut %d items, ready to move") % len(cutRows))
+	script_playlistCut.__doc__ = _("Cuts selected playlist track(s) so they can be moved.")
+
+	def _pastePlaylistCut(self, placeAfter=False, explicitKey=False):
+		cutRows = list(self._plCutRows)
+		cutNames = list(self._plCutNames)
+		tree, rows, targetIdx, inSidebar = self._getPlaylistContext()
+		if inSidebar:
+			if explicitKey or cutRows:
+				ui.message(_("Move to the playlist tracks list to paste tracks"))
+				return True
+			return False
+		if not tree:
+			return False
+		if not cutRows:
+			if explicitKey:
+				ui.message(_("Nothing cut to paste"))
+				return True
+			# Plain Ctrl+V with nothing cut -> pass through to VLC's Open URL shortcut
+			return False
+		if not rows or targetIdx < 0:
+			ui.message(_("Cannot paste here"))
+			return True
+		validCut = [r for r in cutRows if 0 <= r < len(rows)]
+		if not validCut:
+			self._plCutRows = []
+			self._plCutNames = []
+			ui.message(_("Cut items are no longer available"))
+			return True
+
+		targetTitle, _targetDur = getRowTitleAndDuration(rows[targetIdx])
+		movedCount, focusRow = moveMultipleRows(tree, validCut, targetIdx, placeAfter=placeAfter)
+		self._plCutRows = []
+		self._plCutNames = []
+		self._plSelectedRows.clear()
+		self._plSelectionAnchor = None
+
+		if movedCount <= 0:
+			ui.message(_("Already in position, no items moved"))
+			return True
+
+		try:
+			newRows = getPlaylistRows(tree)
+			if 0 <= focusRow < len(newRows):
+				newRows[focusRow].setFocus()
+		except Exception:
+			pass
+
+		itemLabel = (cutNames[0] if cutNames and cutNames[0] else _("1 item")) if movedCount == 1 else _("%d items") % movedCount
+		if placeAfter:
+			if targetTitle:
+				# TRANSLATORS: Announced after moving track(s) below the focused destination track
+				ui.message(_("Moved {items} below {target}").format(items=itemLabel, target=targetTitle))
+			else:
+				ui.message(_("Moved {items} below the focused item").format(items=itemLabel))
+		else:
+			if targetTitle:
+				# TRANSLATORS: Announced after moving track(s) above the focused destination track
+				ui.message(_("Moved {items} above {target}").format(items=itemLabel, target=targetTitle))
+			else:
+				ui.message(_("Moved {items} above the focused item").format(items=itemLabel))
+		return True
+
+	def script_playlistPasteBefore(self, gesture):
+		if not self._pastePlaylistCut(placeAfter=False, explicitKey=False):
+			gesture.send()
+	script_playlistPasteBefore.__doc__ = _("Moves cut playlist track(s) above the focused track (passes Ctrl+V to VLC Open URL when nothing is cut).")
+
+	def script_playlistPasteBeforeExplicit(self, gesture):
+		if not self._pastePlaylistCut(placeAfter=False, explicitKey=True):
+			gesture.send()
+	script_playlistPasteBeforeExplicit.__doc__ = _("Moves cut playlist track(s) above the focused track.")
+
+	def script_playlistPasteAfter(self, gesture):
+		if not self._pastePlaylistCut(placeAfter=True, explicitKey=True):
+			gesture.send()
+	script_playlistPasteAfter.__doc__ = _("Moves cut playlist track(s) below the focused track.")
 
 	@script(**speechOnDemand)
 	def script_appVolumeControl(self, gesture):
 		focused = api.getFocusObject()
 		if focused and focused.role == controlTypes.Role.EDITABLETEXT:
 			gesture.send()
+			return
+		if getTrackContainerForItem(focused) is not None:
+			mainKey = getattr(gesture, "mainKeyName", "").lower()
+			sendPlainArrowKey(down=(mainKey == "downarrow"))
 			return
 		gesture.send()
 		fg = api.getForegroundObject()
@@ -604,6 +887,15 @@ class AppModule(appModuleHandler.AppModule):
 		"kb:control+l": "togglePlaylist",
 		"kb:control+upArrow": "appVolumeControl",
 		"kb:control+downArrow": "appVolumeControl",
+		"kb:control+space": "playlistToggleSelect",
+		"kb:shift+downArrow": "playlistSelectDown",
+		"kb:shift+upArrow": "playlistSelectUp",
+		"kb:control+a": "playlistSelectAll",
+		"kb:control+x": "playlistCut",
+		"kb:control+shift+x": "playlistCut",
+		"kb:control+v": "playlistPasteBefore",
+		"kb:control+shift+v": "playlistPasteBeforeExplicit",
+		"kb:control+alt+v": "playlistPasteAfter",
 	}
 
 
@@ -710,7 +1002,7 @@ class VLC_mainWindow(IAccessible):
 		info = ("%s %s" % (muteBtn.name or "", muteBtn.description or "")).lower()
 		return "unmute" in info
 
-	def _findShallowDescendant(self, root, targetRoles, maxDepth=3):
+	def _findShallowDescendant(self, root, targetRoles, maxDepth=8):
 		"""Fast bounded search (never descends into TREEVIEW/LIST items) to avoid heavy MSAA walks."""
 		queue = [(root, 0)]
 		while queue:
@@ -723,10 +1015,8 @@ class VLC_mainWindow(IAccessible):
 				continue
 			for child in children:
 				try:
-					if controlTypes.State.INVISIBLE in child.states:
-						continue
 					role = child.role
-					if role in targetRoles:
+					if role in targetRoles and controlTypes.State.INVISIBLE not in child.states:
 						return child
 					# Never recurse into trees/lists (which can hold hundreds of playlist tracks)
 					if role not in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST):
@@ -739,17 +1029,21 @@ class VLC_mainWindow(IAccessible):
 		"""Returns the visible anchored playlist container inside the main window, or None."""
 		try:
 			central = self.getChild(2)
-			# Child 1 is the video/playlist stacked pane in VLC 3.x MSAA tree
-			pane = central.getChild(1)
-			if not pane or controlTypes.State.INVISIBLE in pane.states:
-				return None
 			targetRoles = (
 				controlTypes.Role.TREEVIEW,
 				controlTypes.Role.LIST,
 				controlTypes.Role.EDITABLETEXT,
 			)
-			if self._findShallowDescendant(pane, targetRoles, maxDepth=3) is not None:
-				return pane
+			# Child 1 (or child 0 in some layouts) is the video/playlist stacked pane in VLC 3.x MSAA tree
+			for idx in (1, 0):
+				try:
+					pane = central.getChild(idx)
+				except Exception:
+					pane = None
+				if not pane:
+					continue
+				if self._findShallowDescendant(pane, targetRoles, maxDepth=8) is not None:
+					return pane
 		except Exception:
 			pass
 		return None
@@ -761,10 +1055,40 @@ class VLC_mainWindow(IAccessible):
 		self.appModule.anchoredPlaylist = isOpen
 		return isOpen
 
+	def _findPlaylistTracksTree(self, root, maxDepth=8):
+		"""Finds VLC's playlist tracks TREEVIEW/LIST (skipping the left Sources sidebar tree)."""
+		queue = [(root, 0)]
+		while queue:
+			node, depth = queue.pop(0)
+			if depth >= maxDepth:
+				continue
+			try:
+				children = node.children
+			except Exception:
+				continue
+			for child in children:
+				try:
+					role = child.role
+					if (
+						role in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST)
+						and controlTypes.State.INVISIBLE not in child.states
+						and isPlaylistTrackContainer(child)
+					):
+						return child
+					if role not in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST):
+						queue.append((child, depth + 1))
+				except Exception:
+					continue
+		return None
+
 	def _get_anchoredPlaylist(self):
 		panel = self.getPlaylistPanel()
 		if panel:
-			# Prefer tracks tree/list, then search edit box, then split button
+			# Strongly prefer the actual Tracks tree/list (with real file titles) over the Sources sidebar
+			tracksTree = self._findPlaylistTracksTree(panel, maxDepth=8)
+			if tracksTree is not None:
+				return tracksTree
+			# Fallback to generic tree/list, search edit box, or split button
 			preferredRoles = (
 				controlTypes.Role.TREEVIEW,
 				controlTypes.Role.LIST,
@@ -772,7 +1096,7 @@ class VLC_mainWindow(IAccessible):
 				controlTypes.Role.SPLITBUTTON,
 			)
 			for targetRole in preferredRoles:
-				found = self._findShallowDescendant(panel, (targetRole,), maxDepth=3)
+				found = self._findShallowDescendant(panel, (targetRole,), maxDepth=8)
 				if found is not None:
 					return found
 		try:
@@ -1459,15 +1783,55 @@ class VLC_AnchoredPlaylist(IAccessible):
 	pass
 
 
-class VLC_PlaylistItem(IAccessible):
+class VLC_PlaylistTree(IAccessible):
+	pass
 
-	def script_nextItem(self, gesture):
-		self.selectItem(self.simpleNext)
 
-	def script_previousItem(self, gesture):
-		self.selectItem(self.simplePrevious)
+class VLC_PlaylistTrackItem(IAccessible):
 
-	def selectItem(self, item):
+	def event_gainFocus(self):
+		# In VLC's multi-column Detailed List (Title, Duration, Album), Qt5 can focus the Duration cell;
+		# read both Title and Duration cleanly regardless of which column currently has focus.
+		cells = getRowCellsOnSameRow(self)
+		if len(cells) > 1:
+			title, duration = getRowTitleAndDuration(self)
+			parts = []
+			if title:
+				parts.append(title)
+			if duration and duration != title:
+				parts.append(duration)
+			if self.appModule._plSelectedRows or self.appModule._plCutRows:
+				tree = getTrackContainerForItem(self)
+				if tree:
+					rows = getPlaylistRows(tree, focusedItem=self)
+					idx = getRowIndexForItem(tree, self, rows)
+					if idx in self.appModule._plCutRows:
+						parts.append(_("cut"))
+					elif idx in self.appModule._plSelectedRows:
+						parts.append(_("selected"))
+			if parts:
+				ui.message(", ".join(parts))
+				return
+
+		super(VLC_PlaylistTrackItem, self).event_gainFocus()
+		# Zero overhead when nothing is selected or cut
+		if not self.appModule._plSelectedRows and not self.appModule._plCutRows:
+			return
+		tree = getTrackContainerForItem(self)
+		if not tree:
+			return
+		rows = getPlaylistRows(tree, focusedItem=self)
+		idx = getRowIndexForItem(tree, self, rows)
+		if idx < 0:
+			return
+		if idx in self.appModule._plCutRows:
+			# TRANSLATORS: Spoken state tag for a playlist track marked as cut
+			ui.message(_("cut"))
+		elif idx in self.appModule._plSelectedRows:
+			# TRANSLATORS: Spoken state tag for a playlist track marked as selected
+			ui.message(_("selected"))
+
+	def _selectLegacyListItem(self, item):
 		if item and item.role == controlTypes.Role.LISTITEM:
 			item.scrollIntoView()
 			api.setNavigatorObject(item)
@@ -1482,6 +1846,18 @@ class VLC_PlaylistItem(IAccessible):
 					ui.message(item.name)
 			else:
 				tones.beep(200, 20)
+
+	def script_nextItem(self, gesture):
+		if self.role == controlTypes.Role.LISTITEM and self.windowText == u"StandardPLPanelClassWindow":
+			self._selectLegacyListItem(self.simpleNext)
+		else:
+			gesture.send()
+
+	def script_previousItem(self, gesture):
+		if self.role == controlTypes.Role.LISTITEM and self.windowText == u"StandardPLPanelClassWindow":
+			self._selectLegacyListItem(self.simplePrevious)
+		else:
+			gesture.send()
 
 	__gestures = {
 		"kb:downArrow": "nextItem",
