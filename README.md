@@ -1,6 +1,6 @@
 # VLC Media Player NVDA Add-on
 
-Enhanced accessibility add-on for **VLC Media Player 3.x** with **NVDA**, based on the VLC NVDA Add-on by Javi Dominguez and updated with all improvements developed for the VLC JAWS scripts.
+Enhanced accessibility add-on for **VLC Media Player 3.x** with **NVDA**, providing improved playback control navigation, status bar reporting, full playlist keyboard reordering, and automatic GitHub updates.
 
 ## Requirements
 
@@ -60,4 +60,4 @@ Additional enhancements:
 
 ## License
 
-Covered by the **GNU General Public License**. Based on the original VLC NVDA Add-on by Javi Dominguez.
+Covered by the **GNU General Public License**.
