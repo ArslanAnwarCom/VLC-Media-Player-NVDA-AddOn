@@ -54,8 +54,9 @@ Additional enhancements:
 
 ## Installation
 
-1. Download and double-click `VLC-*.nvda-addon` from the [Releases](https://github.com/ArslanAnwarCom/VLC-Media-Player-NVDA-AddOn/releases) page to install directly into NVDA.
-2. Restart NVDA when prompted.
+1. Download and double-click `VLC-Media-Player-*.nvda-addon` from the [Releases](https://github.com/ArslanAnwarCom/VLC-Media-Player-NVDA-AddOn/releases) page to install directly into NVDA.
+2. *(Upgrading from v1.1.0 or earlier)* If you previously installed an older version under the internal ID `VLC`, remove the old `VLC` entry in **NVDA Tools → Add-on Store → Installed Add-ons** (or restart NVDA once after installing `VLC-Media-Player` so it cleans up automatically).
+3. Restart NVDA when prompted.
 
 ## License
 

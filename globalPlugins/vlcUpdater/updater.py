@@ -80,11 +80,21 @@ def getCurrentVersion():
 
 
 def getAddonName():
-	"""Returns the add-on's manifest name (e.g. 'VLC')."""
+	"""Returns the add-on's manifest name (e.g. 'VLC-Media-Player')."""
 	addon = getAddon()
 	if addon and addon.manifest.get("name"):
 		return str(addon.manifest["name"]).strip()
-	return "VLC"
+	return "VLC-Media-Player"
+
+
+def isLegacySelfAddon(addon):
+	"""Returns True if addon is an older v<=1.1.0 build of this add-on under the old 'VLC' ID."""
+	if not addon or addon.name.lower() != "vlc":
+		return False
+	manifest = getattr(addon, "manifest", None) or {}
+	url = str(manifest.get("url") or "").lower()
+	author = str(manifest.get("author") or "").lower()
+	return ("arslananwarcom" in url) or ("arslan anwar" in author)
 
 
 def normalizeVersionString(versionStr):
@@ -393,12 +403,15 @@ def _finishDownload(progressDlg, result, cancelled, releaseInfo):
 		bundle = addonHandler.AddonBundle(tempPath)
 		bundleName = (bundle.manifest.get("name") or "").strip()
 		expectedName = getAddonName()
-		if bundleName and expectedName and bundleName.lower() != expectedName.lower():
+		allowedNames = {expectedName.lower(), "vlc-media-player", "vlc"}
+		if bundleName and bundleName.lower() not in allowedNames:
 			raise ValueError("Unexpected add-on bundle name: %s" % bundleName)
 
-		# Mark currently installed version of this add-on for removal before installing the new bundle
+		# Mark currently installed version (and any legacy ArslanAnwarCom 'VLC' build) for removal before installing
 		for addon in addonHandler.getAvailableAddons():
-			if not addon.isPendingRemove and addon.name.lower() == bundleName.lower():
+			if addon.isPendingRemove:
+				continue
+			if addon.name.lower() == bundleName.lower() or isLegacySelfAddon(addon):
 				addon.requestRemove()
 
 		addonHandler.installAddonBundle(bundle)

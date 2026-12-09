@@ -20,7 +20,7 @@ except Exception:
 from scriptHandler import script
 import wx
 
-from .updater import checkForUpdates, ensureConfigSpec
+from .updater import checkForUpdates, ensureConfigSpec, getAddonName, isLegacySelfAddon
 
 addonHandler.initTranslation()
 ensureConfigSpec()
@@ -71,8 +71,16 @@ class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 		ensureConfigSpec()
 		self._startupTimer = None
 
+		if getAddonName().lower() == "vlc-media-player":
+			try:
+				for addon in addonHandler.getAvailableAddons():
+					if not addon.isPendingRemove and isLegacySelfAddon(addon):
+						addon.requestRemove()
+			except Exception:
+				pass
+
 		if NVDASettingsDialog is not None and hasattr(settingsDialogs, "SettingsPanel"):
-			if VLCPanel not in NVDASettingsDialog.categoryClasses:
+			if not any(cls.__name__ == "VLCPanel" for cls in NVDASettingsDialog.categoryClasses):
 				NVDASettingsDialog.categoryClasses.append(VLCPanel)
 
 		if not globalVars.appArgs.secure and config.conf["VLC"]["autoCheckUpdates"]:
