@@ -15,6 +15,9 @@ Enhanced accessibility add-on for **VLC Media Player 3.x** with **NVDA**, provid
 | `Enter` | Activate the selected playback control |
 | `NVDA+F5` | Restore focus to the playback controls pane |
 | `I` | Read playback status (track title, elapsed/total time, `playing`, `recording`, `Muted`, `Loop all` / `Loop one`, etc.; works even when VLC's Status Bar is hidden) |
+| `T` then `E` | Enter time mode (low beep) and announce **elapsed time** |
+| `T` then `R` | Enter time mode (low beep) and announce **remaining time** |
+| `T` then `T` | Enter time mode (low beep) and announce **total time** |
 | `Left` / `Right Arrow` (plain, `Shift`, `Control`, `Alt`, `Control+Alt`) | Seek backward / forward and announce elapsed time |
 | `Up` / `Down Arrow`, `Control+Up` / `Down Arrow` | Adjust volume and announce the new volume percentage |
 | `M` | Toggle Mute (`Muted` / `Unmuted`) |
