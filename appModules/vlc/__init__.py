@@ -3,7 +3,6 @@
 # Enhanced appModule for VLC Media Player 3.x
 # This file is covered by the GNU General Public License.
 # See the file COPYING.txt for more details.
-# Original Copyright (C) 2015-2018 Javi Dominguez <fjavids@gmail.com>
 # Enhancements (3-state loop, mute, recording, speed, hidden status bar fallback,
 # window title on focus, and Ctrl+L playlist mode) by Arslan Anwar.
 
