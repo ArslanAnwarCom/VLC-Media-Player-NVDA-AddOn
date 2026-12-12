@@ -226,6 +226,7 @@ class AppModule(appModuleHandler.AppModule):
 		self._lastShuffleTime = 0.0
 		self._lastMuteTime = 0.0
 		self._lastSpeed = "1.00x"
+		self._timeLayerUntil = 0.0
 		self._plSelectedRows = set()
 		self._plSelectionAnchor = None
 		self._plCutRows = []
@@ -529,6 +530,9 @@ class AppModule(appModuleHandler.AppModule):
 	script_stopPlayback.__doc__ = _("Stops playback and announces Stopped or Already stopped.")
 
 	def script_leaveMenu(self, gesture):
+		if time() <= self._timeLayerUntil:
+			self._timeLayerUntil = 0.0
+			return
 		if self._plCutRows:
 			self._plCutRows = []
 			self._plCutNames = []
@@ -1370,6 +1374,63 @@ class VLC_mainWindow(IAccessible):
 			if spoken:
 				ui.message(spoken)
 
+	def _parseTimeToSeconds(self, t):
+		t = (t or "").strip()
+		if t.startswith("-"):
+			t = t[1:].strip()
+		parts = t.split(":")
+		try:
+			if len(parts) == 3:
+				return int(parts[0]) * 3600 + int(parts[1]) * 60 + int(parts[2])
+			elif len(parts) == 2:
+				return int(parts[0]) * 60 + int(parts[1])
+		except ValueError:
+			pass
+		return None
+
+	def _formatSecondsToTimeStr(self, totalSeconds):
+		hours, rem = divmod(max(0, int(totalSeconds)), 3600)
+		minutes, seconds = divmod(rem, 60)
+		if hours > 0:
+			return "%d:%02d:%02d" % (hours, minutes, seconds)
+		return "%d:%02d" % (minutes, seconds)
+
+	def _isTimeLayerActive(self):
+		return time() <= self.appModule._timeLayerUntil
+
+	def _clearTimeLayer(self):
+		self.appModule._timeLayerUntil = 0.0
+
+	def sayTimePart(self, kind):
+		if not self.getTrackTitle():
+			# TRANSLATORS: Message when the playlist is empty and there is no track to play
+			ui.message(_("Empty"))
+			return
+		rawTime = self.getRawTime()
+		if not rawTime or "/" not in rawTime:
+			# TRANSLATORS: Message when playback time cannot be read
+			ui.message(_("Time not available"))
+			return
+		elapsedRaw, totalRaw = rawTime.split("/", 1)
+		if kind == "elapsed":
+			spoken = self.composeTime(elapsedRaw)
+		elif kind == "total":
+			spoken = self.composeTime(totalRaw)
+		elif kind == "remaining":
+			elapsedSec = self._parseTimeToSeconds(elapsedRaw)
+			totalSec = self._parseTimeToSeconds(totalRaw)
+			if elapsedSec is not None and totalSec is not None:
+				spoken = self.composeTime(self._formatSecondsToTimeStr(max(0, totalSec - elapsedSec)))
+			else:
+				spoken = ""
+		else:
+			spoken = ""
+		if spoken:
+			ui.message(spoken)
+		else:
+			# TRANSLATORS: Message when playback time cannot be read
+			ui.message(_("Time not available"))
+
 	def reportVolume(self):
 		vol = self.volumeDisplay
 		if vol and vol.value:
@@ -1601,9 +1662,41 @@ class VLC_mainWindow(IAccessible):
 	# TRANSLATORS: message shown in Input gestures dialog for this script
 	script_repeat.__doc__ = _("Cycles loop mode and announces Loop all, Loop one, or No loop.")
 
+	@script(**speechOnDemand)
+	def script_timeLayer(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		if self._isTimeLayerActive():
+			self._clearTimeLayer()
+			self.sayTimePart("total")
+			return
+		self.appModule._timeLayerUntil = time() + 3.0
+		tones.beep(200, 40)
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_timeLayer.__doc__ = _("Enters time mode (low beep), then press E for elapsed time, R for remaining time, or T for total time.")
+
+	@script(**speechOnDemand)
+	def script_elapsedTime(self, gesture):
+		if self.isAnchoredPlaylistOpen():
+			gesture.send()
+			return
+		if self._isTimeLayerActive():
+			self._clearTimeLayer()
+			self.sayTimePart("elapsed")
+			return
+		gesture.send()
+	# TRANSLATORS: message shown in Input gestures dialog for this script
+	script_elapsedTime.__doc__ = _("Announces elapsed time when pressed after T; otherwise passes E to VLC.")
+
+	@script(**speechOnDemand)
 	def script_shuffle(self, gesture):
 		if self.isAnchoredPlaylistOpen():
 			gesture.send()
+			return
+		if self._isTimeLayerActive():
+			self._clearTimeLayer()
+			self.sayTimePart("remaining")
 			return
 		now = time()
 		rapid = (now - self.appModule._lastShuffleTime) < 0.30
@@ -1677,6 +1770,8 @@ class VLC_mainWindow(IAccessible):
 
 	__gestures = {
 		"kb:I": "readStatusBar",
+		"kb:T": "timeLayer",
+		"kb:E": "elapsedTime",
 		"kb:L": "repeat",
 		"kb:R": "shuffle",
 		"kb:M": "toggleMute",
