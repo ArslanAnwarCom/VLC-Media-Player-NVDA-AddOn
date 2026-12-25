@@ -61,6 +61,10 @@ Additional enhancements:
 2. *(Upgrading from v1.1.0 or earlier)* If you previously installed an older version under the internal ID `VLC`, remove the old `VLC` entry in **NVDA Tools → Add-on Store → Installed Add-ons** (or restart NVDA once after installing `VLC-Media-Player` so it cleans up automatically).
 3. Restart NVDA when prompted.
 
+## Related Project
+
+- **Using JAWS instead of NVDA?** Check out the companion [VLC Media Player JAWS Scripts](https://github.com/ArslanAnwarCom/VLC-Media-Player-JAWS-Scripts) with matching features and keyboard shortcuts.
+
 ## License
 
 Covered by the **GNU General Public License**.
