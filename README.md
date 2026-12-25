@@ -26,6 +26,7 @@ Enhanced accessibility add-on for **VLC Media Player 3.x** with **NVDA**, provid
 | `Shift+R` | Toggle Recording (`Recording started` / `Recording stopped`) |
 | `[` / `]` / `+` / `-` | Change playback speed and announce the new speed (`Speed: 1.25x`, etc.) |
 | `=` | Reset playback speed to normal and announce `Normal speed: 1.00x` |
+| `Control+T` | Open VLC's **Go to Time** dialog with spoken **hours, minutes and seconds**: type digits (moves on after two), `Tab` / `Left` / `Right Arrow` to switch part, `Up` / `Down Arrow` to change it, `Space` to hear the whole time, `Enter` to jump |
 | `S` | Stop playback (`Stopped` / `Already stopped`) |
 | `F` / `F11` | Toggle full screen (`Full Screen is shown` / `Exited full screen`, or `Full screen not available` when no video is playing) |
 | `Control+L` | Toggle VLC Playlist view (announces `Playlist` / `Playlist closed` and focuses the tracks list directly) |
