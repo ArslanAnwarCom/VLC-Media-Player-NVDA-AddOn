@@ -3,6 +3,7 @@
 # GitHub Releases auto-updater for VLC Media Player NVDA Add-on
 # Covered by the GNU General Public License.
 
+import html
 import json
 import os
 import re
@@ -11,6 +12,7 @@ import tempfile
 import threading
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import webbrowser
 
@@ -132,6 +134,81 @@ def _buildSslContext():
 		return None
 
 
+def _openUrl(url, currentVersion, timeout):
+	request = urllib.request.Request(url, headers={"User-Agent": "VLC-NVDA-AddOn/%s" % currentVersion})
+	return urllib.request.urlopen(request, timeout=timeout, context=_buildSslContext())
+
+
+def _fetchLatestReleaseFromWebsite(currentVersion):
+	"""Gets the latest release from github.com pages, which don't count towards the API rate limit.
+	GitHub allows 60 anonymous API requests an hour for each public IP address. Many people can share
+	one address, so the limit is easily reached. Returns the same details as fetchLatestRelease.
+	"""
+	with _openUrl(GITHUB_RELEASES_URL + "/latest", currentVersion, timeout=15) as response:
+		# GitHub redirects to /releases/tag/<tag>, or to /releases if nothing is published.
+		htmlUrl = response.geturl()
+	_base, separator, tagInUrl = htmlUrl.partition("/releases/tag/")
+	version = normalizeVersionString(urllib.parse.unquote(tagInUrl))
+	if not separator or not version:
+		return None
+
+	releaseInfo = {
+		"tagName": urllib.parse.unquote(tagInUrl),
+		"version": version,
+		"title": urllib.parse.unquote(tagInUrl),
+		"notes": "",
+		"htmlUrl": htmlUrl,
+		"downloadUrl": "",
+		"assetName": "",
+		"assetSize": 0,
+	}
+	# The version alone is enough to tell the user about an update. Without the package address,
+	# the update dialog offers the release page instead of installing the update.
+	try:
+		page = _readText("%s/expanded_assets/%s" % (GITHUB_RELEASES_URL, tagInUrl), currentVersion)
+		releaseInfo["downloadUrl"], releaseInfo["assetName"] = _parseAssets(page)
+	except Exception:
+		log.debugWarning("Could not get the release package from github.com", exc_info=True)
+	try:
+		feed = _readText(GITHUB_RELEASES_URL + ".atom", currentVersion)
+		releaseInfo["notes"] = _parseNotes(feed, tagInUrl)
+	except Exception:
+		log.debugWarning("Could not get the release notes from github.com", exc_info=True)
+	return releaseInfo
+
+
+def _readText(url, currentVersion):
+	with _openUrl(url, currentVersion, timeout=15) as response:
+		return response.read().decode("utf-8", errors="replace")
+
+
+def _parseAssets(page):
+	"""Finds the add-on package in GitHub's list of release files. Returns its address and name."""
+	match = re.search(r'href="(/[^"]+/releases/download/[^"]+\.nvda-addon)"', page, re.IGNORECASE)
+	if not match:
+		return "", ""
+	url = "https://github.com" + html.unescape(match.group(1))
+	return url, urllib.parse.unquote(url.rpartition("/")[2])
+
+
+def _parseNotes(feed, tagInUrl):
+	"""Finds the notes of a release in the releases feed and returns them as plain text."""
+	for entry in feed.split("<entry>")[1:]:
+		if '/releases/tag/%s"' % tagInUrl not in entry:
+			continue
+		match = re.search(r"<content[^>]*>(.*?)</content>", entry, re.DOTALL)
+		if not match:
+			break
+		# The feed holds escaped HTML.
+		text = html.unescape(match.group(1))
+		text = re.sub(r"<li[^>]*>\s*", "- ", text)
+		text = re.sub(r"<br[^>]*>\n?", "\n", text)
+		text = html.unescape(re.sub(r"<[^>]+>", "", text))
+		text = re.sub(r"\n\s*\n", "\n", text).strip()
+		return "" if text == "No content." else text
+	return ""
+
+
 def fetchLatestRelease(currentVersion):
 	"""Queries GitHub Releases API and returns parsed release metadata dict, or None if no release exists."""
 	req = urllib.request.Request(
@@ -149,7 +226,9 @@ def fetchLatestRelease(currentVersion):
 		if e.code == 404:
 			# Repository has no published releases yet
 			return None
-		raise
+		# Most often 403 or 429, because the API rate limit has been reached.
+		log.debugWarning("GitHub API request failed (%s), using github.com instead" % e)
+		return _fetchLatestReleaseFromWebsite(currentVersion)
 
 	data = json.loads(raw)
 	if data.get("draft") or data.get("prerelease"):
