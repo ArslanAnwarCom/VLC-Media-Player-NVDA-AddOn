@@ -1,6 +1,7 @@
 # Build scripts and packaged NVDA add-on outputs
 build_addon.ps1
 *.nvda-addon
+bin/
 
 # Python bytecode caches
 __pycache__/

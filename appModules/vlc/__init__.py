@@ -19,9 +19,10 @@ from .playlistDrag import (
 	moveMultipleRows,
 	sendPlainArrowKey,
 )
+from .goToTime import HOURS, MINUTES, SECONDS, TimeEntry
 import appModuleHandler
 import addonHandler
-from NVDAObjects.IAccessible import IAccessible, qt
+from NVDAObjects.IAccessible import IAccessible, getNVDAObjectFromEvent, qt
 from NVDAObjects.behaviors import Dialog
 import controlTypes
 # controlTypes module compatibility with old versions of NVDA
@@ -40,8 +41,10 @@ import ui
 import globalVars
 from speech import speakObject, SpeechMode
 import tones
+import braille
 from time import sleep, time
 from scriptHandler import script
+from keyboardHandler import KeyboardInputGesture
 import textInfos
 import re
 import gui
@@ -83,6 +86,9 @@ else:
 LOOP_NONE = 0
 LOOP_ALL = 1
 LOOP_ONE = 2
+
+# Window class (without its style suffix) of VLC's Go to Time dialog
+GO_TO_TIME_WINDOW_CLASS = u"Qt5QWindowTool"
 
 # Win32 constants for fullscreen window detection
 _GWL_STYLE = -16
@@ -226,6 +232,8 @@ class AppModule(appModuleHandler.AppModule):
 		self._lastMuteTime = 0.0
 		self._lastSpeed = "1.00x"
 		self._timeLayerUntil = 0.0
+		#: Time being entered in the Go to Time dialog, or None when that dialog is closed
+		self._goToTime = None
 		self._plSelectedRows = set()
 		self._plSelectionAnchor = None
 		self._plCutRows = []
@@ -307,7 +315,19 @@ class AppModule(appModuleHandler.AppModule):
 							obj.name = obj.previous.name
 						clsList.insert(0, VLC_mediaInfo)
 		if obj.role == controlTypes.Role.SPINBUTTON:
-			clsList.insert(0, VLC_spinButton)
+			# The time field of the Go to Time dialog is the only one in a tool window that exposes no value.
+			if (obj.windowClassName or "").startswith(GO_TO_TIME_WINDOW_CLASS) and not obj.value:
+				clsList.insert(0, VLC_goToTimeField)
+			else:
+				clsList.insert(0, VLC_spinButton)
+		elif (
+			obj.role == controlTypes.Role.BUTTON
+			and self._goToTime
+			and obj.windowHandle == self._goToTime.hwnd
+			and obj.description
+		):
+			# Only the reset button has a tooltip, which is its description
+			clsList.insert(0, VLC_goToTimeResetButton)
 		if obj.role == controlTypes.Role.DIALOG and (obj.windowClassName == u'Qt5QWindowToolSaveBits' or obj.windowClassName == u'Qt5QWindowIcon'):
 			clsList.insert(0, VLC_Dialog)
 		# IMPORTANT: Never access obj.children or obj.parent.children inside chooseNVDAObjectOverlayClasses
@@ -331,6 +351,13 @@ class AppModule(appModuleHandler.AppModule):
 		nextHandler()
 
 	def event_gainFocus(self, obj, nextHandler):
+		if (
+			self._goToTime
+			and obj.windowHandle != self._goToTime.hwnd
+			and not winUser.isWindowVisible(self._goToTime.hwnd)
+		):
+			# The Go to Time dialog was closed. It starts from the playback time when it opens again.
+			self._goToTime = None
 		if obj.role == controlTypes.Role.MENUBAR and hasattr(obj.parent, "playbackControls"):
 			api.setFocusObject(obj.parent)
 		elif (
@@ -1847,10 +1874,251 @@ class VLC_pane(qt.LayeredPane):
 class VLC_spinButton(IAccessible):
 
 	def event_gainFocus(self):
-		ui.message(self.value)
+		if self.value:
+			ui.message(self.value)
+		else:
+			self.reportFocus()
 
 	def event_valueChange(self):
+		if self.value:
+			ui.message(self.value)
+
+
+class VLC_goToTimeField(IAccessible):
+	"""The hours, minutes and seconds field of the Go to Time dialog (Ctrl+T).
+	VLC exposes no name or value for it, so both come from the TimeEntry kept by the appModule."""
+
+	# TRANSLATORS: category for VLC input gestures
+	scriptCategory = _("VLC")
+
+	_cache_name = False
+	_cache_value = False
+
+	def _get_entry(self):
+		entry = self.appModule._goToTime
+		return entry if entry and entry.hwnd == self.windowHandle else None
+
+	_cache_entry = False
+
+	def _get_name(self):
+		entry = self.entry
+		if not entry:
+			return None
+		return {
+			# TRANSLATORS: Hours part of the time field in the Go to Time dialog
+			HOURS: _("Hours"),
+			# TRANSLATORS: Minutes part of the time field in the Go to Time dialog
+			MINUTES: _("Minutes"),
+			# TRANSLATORS: Seconds part of the time field in the Go to Time dialog
+			SECONDS: _("Seconds"),
+		}[entry.part]
+
+	def _get_value(self):
+		entry = self.entry
+		return str(entry.value) if entry else None
+
+	def _getMainWindow(self):
+		try:
+			owner = winUser.getWindow(self.windowHandle, winUser.GW_OWNER)
+			obj = getNVDAObjectFromEvent(owner, winUser.OBJID_CLIENT, 0) if owner else None
+		except Exception:
+			return None
+		return obj if isinstance(obj, VLC_mainWindow) else None
+
+	def _getPlaybackSeconds(self):
+		"""Playback time in seconds, which is what VLC puts in the field when the dialog opens."""
+		mainWindow = self._getMainWindow()
+		rawTime = mainWindow.getRawTime() if mainWindow else ""
+		if "/" not in rawTime:
+			return 0
+		elapsedRaw, totalRaw = rawTime.split("/", 1)
+		seconds = mainWindow._parseTimeToSeconds(elapsedRaw) or 0
+		if elapsedRaw.strip().startswith("-"):
+			# VLC is showing the remaining time instead of the elapsed time
+			seconds = (mainWindow._parseTimeToSeconds(totalRaw) or 0) - seconds
+		return max(0, seconds)
+
+	def _composeEntryTime(self):
+		return VLC_mainWindow.composeTime(self, self.entry.timeString)
+
+	def _sendDigit(self, digit):
+		# Numpad virtual keys type the same digit in every keyboard layout.
+		KeyboardInputGesture(set(), winUser.VK_NUMPAD0 + digit, 0, False).send()
+
+	def _typeIntoVLC(self):
+		"""Replaces the whole time in VLC's field with the time of the entry."""
+		# Home goes to the hours without selecting them. Moving to the minutes and back selects them,
+		# and VLC goes to the next part by itself after every two digits.
+		for key in ("home", "control+rightArrow", "control+leftArrow"):
+			KeyboardInputGesture.fromName(key).send()
+		for digit in self.entry.digits:
+			self._sendDigit(int(digit))
+		braille.handler.handleUpdate(self)
+
+	def _reportPart(self):
+		ui.message("%s %s" % (self.name, self.value))
+		braille.handler.handleUpdate(self)
+
+	def event_gainFocus(self):
+		isNew = not self.entry
+		if isNew:
+			self.appModule._goToTime = TimeEntry(self.windowHandle, self._getPlaybackSeconds())
+		super(VLC_goToTimeField, self).event_gainFocus()
+		if isNew:
+			# TRANSLATORS: Time shown when the Go to Time dialog opens
+			ui.message(_("Current time: %s") % self._composeEntryTime())
+
+	def event_valueChange(self):
+		# Changes are announced by the scripts
+		pass
+
+	def event_typedCharacter(self, *args, **kwargs):
+		# These are the digits sent by _typeIntoVLC
+		pass
+
+	def script_typeDigit(self, gesture):
+		if not self.entry:
+			gesture.send()
+			return
+		digit = int(gesture.mainKeyName[-1])
+		complete = self.entry.typeDigit(digit)
+		if complete is None:
+			tones.beep(200, 40)
+			# TRANSLATORS: Announced when the typed hours, minutes or seconds are too high
+			ui.message(_("Maximum %d") % self.entry.maximum)
+			return
+		self._typeIntoVLC()
+		ui.message(str(digit))
+		if complete:
+			if self.entry.movePart(1):
+				self._reportPart()
+			else:
+				ui.message(self._composeEntryTime())
+
+	def script_clearPart(self, gesture):
+		if not self.entry:
+			gesture.send()
+			return
+		self.entry.clearPart()
+		self._typeIntoVLC()
+		self._reportPart()
+
+	def script_changeValue(self, gesture):
+		if not self.entry:
+			gesture.send()
+			return
+		self.entry.changeValue({"upArrow": 1, "downArrow": -1, "pageUp": 10, "pageDown": -10}[gesture.mainKeyName])
+		self._typeIntoVLC()
 		ui.message(self.value)
+
+	def script_nextPart(self, gesture):
+		if self.entry:
+			self.entry.movePart(1)
+			self._reportPart()
+		else:
+			gesture.send()
+
+	def script_previousPart(self, gesture):
+		if self.entry:
+			self.entry.movePart(-1)
+			self._reportPart()
+		else:
+			gesture.send()
+
+	def script_firstPart(self, gesture):
+		if self.entry:
+			self.entry.setPart(HOURS)
+			self._reportPart()
+		else:
+			gesture.send()
+
+	def script_lastPart(self, gesture):
+		if self.entry:
+			self.entry.setPart(SECONDS)
+			self._reportPart()
+		else:
+			gesture.send()
+
+	def script_tab(self, gesture):
+		if self.entry and self.entry.movePart(1):
+			self._reportPart()
+			return
+		# Leave the field: VLC itself has to go through hours, minutes and seconds
+		KeyboardInputGesture.fromName("home").send()
+		for part in (HOURS, MINUTES, SECONDS):
+			gesture.send()
+
+	def script_shiftTab(self, gesture):
+		if self.entry and self.entry.movePart(-1):
+			self._reportPart()
+			return
+		# Leave the field from the hours, the first part for VLC as well
+		KeyboardInputGesture.fromName("home").send()
+		gesture.send()
+
+	def script_reportTime(self, gesture):
+		if self.entry:
+			ui.message(self._composeEntryTime())
+		else:
+			gesture.send()
+
+	def script_accept(self, gesture):
+		# The time is already in VLC's field. This is a script so that Enter waits for pending digits.
+		gesture.send()
+
+	__gestures = {
+		"kb:upArrow": "changeValue",
+		"kb:downArrow": "changeValue",
+		"kb:pageUp": "changeValue",
+		"kb:pageDown": "changeValue",
+		"kb:rightArrow": "nextPart",
+		"kb:leftArrow": "previousPart",
+		"kb:control+rightArrow": "nextPart",
+		"kb:control+leftArrow": "previousPart",
+		"kb:home": "firstPart",
+		"kb:end": "lastPart",
+		"kb:tab": "tab",
+		"kb:shift+tab": "shiftTab",
+		"kb:backspace": "clearPart",
+		"kb:delete": "clearPart",
+		"kb:space": "reportTime",
+		"kb:enter": "accept",
+		"kb:numpadEnter": "accept",
+	}
+	for _digit in range(10):
+		__gestures["kb:%d" % _digit] = "typeDigit"
+		__gestures["kb:numLockNumpad%d" % _digit] = "typeDigit"
+	del _digit
+
+
+class VLC_goToTimeResetButton(IAccessible):
+	"""The Go to Time dialog's reset button, which only has an icon and a tooltip."""
+
+	description = None
+
+	def _get_name(self):
+		return super(VLC_goToTimeResetButton, self)._get_description()
+
+	def _resetEntry(self):
+		entry = self.appModule._goToTime
+		if entry:
+			entry.setSeconds(0)
+			entry.setPart(HOURS)
+			ui.message(VLC_mainWindow.composeTime(self, entry.timeString))
+
+	def doAction(self, index=None):
+		super(VLC_goToTimeResetButton, self).doAction(index)
+		self._resetEntry()
+
+	def script_reset(self, gesture):
+		gesture.send()
+		self._resetEntry()
+
+	__gestures = {
+		"kb:space": "reset",
+		"kb:enter": "reset",
+		"kb:numpadEnter": "reset",
+	}
 
 
 class VLC_mediaInfo(IAccessible):
