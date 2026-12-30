@@ -3,12 +3,15 @@
 # Accessible Playlist Multi-Selection and Cut/Paste Drag-and-Drop for VLC 3.x (NVDA)
 # Covered by the GNU General Public License.
 
-from time import sleep
+from collections import namedtuple
+from time import sleep, time
 import re
 
 import addonHandler
 import api
+import baseObject
 import controlTypes
+import IAccessibleHandler
 from logHandler import log
 import winUser
 
@@ -103,9 +106,178 @@ _TRACK_CONTAINER_ROLES = (
 )
 
 
+_ROLE_SYSTEM_COLUMNHEADER = 25
+_STATE_SYSTEM_UNAVAILABLE_ON_SCREEN = 0x8000 | 0x10000  # invisible or offscreen
+_STATE_SYSTEM_FOCUSED = 0x4
+_Rect = namedtuple("_Rect", ("left", "top", "width", "height"))
+
+
+def _getColumnCount(tree):
+	"""Returns how many columns the playlist table has, or 0 if it has no column headers.
+
+	VLC exposes one header and one cell per track for every column (13 in VLC 3), also for hidden columns.
+	"""
+	try:
+		ia = tree.IAccessibleObject
+		total = ia.accChildCount
+		count = 0
+		while count < total:
+			child = IAccessibleHandler.accChild(ia, count + 1)
+			if not child or child[0].accRole(child[1]) != _ROLE_SYSTEM_COLUMNHEADER:
+				break
+			count += 1
+		return count
+	except Exception:
+		return 0
+
+
+class _TrackRow(object):
+	"""One playlist track, read directly from VLC.
+
+	Creating an NVDAObject for each of the 13 cells of every track takes far too long in big playlists.
+	"""
+
+	role = controlTypes.Role.TREEVIEWITEM
+	value = None
+	firstChild = None
+
+	def __init__(self, tree, firstCell, colCount):
+		self._tree = tree
+		self._firstCell = firstCell
+		self._colCount = colCount
+		self._name = None
+		self._location = None
+
+	def _getCell(self, column):
+		return IAccessibleHandler.accChild(self._tree, self._firstCell + column)
+
+	@staticmethod
+	def _readLocation(cell):
+		try:
+			return _Rect(*cell[0].accLocation(cell[1]))
+		except Exception:
+			return _Rect(0, 0, 0, 0)
+
+	@property
+	def name(self):
+		if self._name is None:
+			try:
+				ia, child = self._getCell(0)
+				self._name = ia.accName(child) or ""
+			except Exception:
+				self._name = ""
+		return self._name
+
+	@property
+	def location(self):
+		if self._location is None:
+			self._location = self._readLocation(self._getCell(0))
+		return self._location
+
+	@property
+	def states(self):
+		try:
+			ia, child = self._getCell(0)
+			if ia.accState(child) & _STATE_SYSTEM_UNAVAILABLE_ON_SCREEN:
+				return {controlTypes.State.INVISIBLE}
+		except Exception:
+			return {controlTypes.State.INVISIBLE}
+		return set()
+
+	@property
+	def duration(self):
+		for column in range(1, self._colCount):
+			cell = self._getCell(column)
+			if not cell or self._readLocation(cell).width <= 0:
+				continue
+			try:
+				text = (cell[0].accName(cell[1]) or "").strip()
+			except Exception:
+				continue
+			if _DURATION_RE.match(text):
+				return text
+		return ""
+
+	@property
+	def hasFocus(self):
+		"""Whether the keyboard focus is on any cell of this track."""
+		for column in range(self._colCount):
+			try:
+				ia, child = self._getCell(column)
+				if ia.accState(child) & _STATE_SYSTEM_FOCUSED:
+					return True
+			except Exception:
+				continue
+		return False
+
+	def setFocus(self):
+		try:
+			ia, child = self._getCell(0)
+			ia.accSelect(1, child)
+		except Exception:
+			pass
+
+
+def _readTrackRows(tree):
+	"""Returns one _TrackRow per track, or [] if tree isn't VLC's playlist table."""
+	colCount = _getColumnCount(tree)
+	if not colCount:
+		return []
+	try:
+		ia = tree.IAccessibleObject
+		cellCount = ia.accChildCount - colCount
+	except Exception:
+		return []
+	if cellCount <= 0 or cellCount % colCount:
+		return []
+	return _sortVisibleRowsByTop([
+		_TrackRow(ia, firstCell, colCount)
+		for firstCell in range(colCount + 1, colCount + cellCount + 1, colCount)
+	])
+
+
+def isAtPlaylistEdge(item, down):
+	"""Returns whether the focus is on the last (down) or first track, or None if that can't be determined.
+
+	This runs on every arrow key, so it only reads the first and last track. It asks VLC where the focus is,
+	because NVDA's focus object lags behind when an arrow key is held down.
+	"""
+	try:
+		tree = getTrackContainerForItem(item)
+		colCount = _getColumnCount(tree) if tree else 0
+		if not colCount:
+			return None
+		ia = tree.IAccessibleObject
+		rowCount, extra = divmod(ia.accChildCount - colCount, colCount)
+		if rowCount < 1 or extra:
+			return None
+		first = _TrackRow(ia, colCount + 1, colCount)
+		row = _TrackRow(ia, colCount * rowCount + 1, colCount) if down else first
+		if not row.hasFocus:
+			return False
+		# VLC can report tracks in the wrong order after a move, so check the position on screen as well.
+		header, headerChild = IAccessibleHandler.accChild(ia, 1)
+		_left, headerTop, _width, headerHeight = header.accLocation(headerChild)
+		firstTop = headerTop + headerHeight
+		loc = row.location
+		if loc.height <= 0:
+			return None
+		if not down:
+			return True if abs(loc.top - firstTop) <= 4 else None
+		if first.location.height > 0 and abs(first.location.top - firstTop) <= 4:
+			return True if abs(loc.top - (firstTop + (rowCount - 1) * loc.height)) <= 4 else None
+		return True
+	except Exception:
+		log.debugWarning("VLC playlist: could not find the focused track", exc_info=True)
+		return None
+
+
 def isSourcesSidebarTree(obj):
 	"""Returns True when obj looks like VLC's left Sources sidebar tree (Media Library, My Computer, etc.)."""
 	if not obj:
+		return False
+	if _getColumnCount(obj) > 1:
+		# Only the tracks list has several columns
 		return False
 	try:
 		checked = 0
@@ -183,6 +355,12 @@ def isInSourcesSidebar(obj):
 def _getHeaderHeight(tree):
 	"""Returns the pixel height of the column header inside PlTreeView, or 0."""
 	try:
+		if _getColumnCount(tree):
+			ia, childID = IAccessibleHandler.accChild(tree.IAccessibleObject, 1)
+			return ia.accLocation(childID)[3]
+	except Exception:
+		pass
+	try:
 		for child in tree.children:
 			if child.role in (controlTypes.Role.HEADER, controlTypes.Role.COLUMNHEADER):
 				loc = child.location
@@ -255,6 +433,10 @@ def _extractRowsFromChildren(children):
 		return []
 
 	# Detect whether Qt5 exposes individual multi-column cells as sibling items
+	headerCount = len([ch for ch in children if ch.role == controlTypes.Role.COLUMNHEADER])
+	if headerCount and len(items) % headerCount == 0:
+		# Hidden columns have cells too, so counting the visible cells isn't enough
+		return _sortVisibleRowsByTop(items[::headerCount])
 	colCount = 1
 	firstVisIdx = -1
 	for i, it in enumerate(items):
@@ -296,6 +478,10 @@ def getPlaylistRows(tree, focusedItem=None):
 	"""Returns an ordered list of column-0 track NVDAObjects (one per playlist row)."""
 	if not tree:
 		return []
+
+	rows = _readTrackRows(tree)
+	if rows:
+		return rows
 
 	# If we have a focused track item, prefer its direct parent's siblings (handles nested root nodes/panes)
 	if focusedItem and focusedItem != tree and focusedItem.role in _TRACK_ITEM_ROLES:
@@ -398,6 +584,8 @@ def getRowCellsOnSameRow(obj):
 
 def getRowTitleAndDuration(obj):
 	"""Returns (title, duration) for any focused cell in VLC's multi-column playlist row."""
+	if isinstance(obj, _TrackRow):
+		return (getRowTitle(obj), obj.duration)
 	cells = getRowCellsOnSameRow(obj)
 	if len(cells) <= 1:
 		return (getRowTitle(obj), "")
@@ -560,10 +748,10 @@ def _performMouseDrag(srcX, srcY, dstX, dstY):
 
 	# Release left mouse button to drop and allow Qt5 PlaylistModel + MSAA layout to settle
 	winUser.mouse_event(winUser.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
-	sleep(0.25)
+	sleep(0.1)
 
 
-def _scrollTree(vpBounds, notches):
+def _scrollTree(vpBounds, notches, settle=0.06):
 	"""Scrolls the playlist tree viewport using mouse wheel (positive=up, negative=down)."""
 	if not vpBounds:
 		return
@@ -571,9 +759,42 @@ def _scrollTree(vpBounds, notches):
 	cx = (vpLeft + vpRight) // 2
 	cy = (vpTop + vpBottom) // 2
 	winUser.setCursorPos(int(cx), int(cy))
-	sleep(0.02)
+	sleep(0.01)
 	winUser.mouse_event(winUser.MOUSEEVENTF_WHEEL, 0, 0, int(notches * _WHEEL_DELTA), 0)
-	sleep(0.06)
+	sleep(settle)
+
+
+def _scrollPage(vpBounds, visIndices, distance, direction):
+	"""Scrolls towards a track that is distance rows off screen, keeping the track at the edge on screen."""
+	# One notch scrolls 3 tracks
+	notches = min((distance + 2) // 3, (len(visIndices) - 2) // 3)
+	for _notch in range(max(1, notches)):
+		_scrollTree(vpBounds, direction, settle=0.01)
+	sleep(0.05)
+
+
+def _scrollToRow(tree, row, vpBounds):
+	"""Scrolls until the track at index row is on screen. Returns the rows read afterwards, or None."""
+	lastTop = None
+	for _step in range(60):
+		rows = getFreshPlaylistRows(tree)
+		if row >= len(rows):
+			return None
+		visible = [i for i, r in enumerate(rows) if isRowVisibleInViewport(r, vpBounds)]
+		if not visible:
+			return None
+		if row in visible:
+			return rows
+		if visible[0] == lastTop:
+			# The list doesn't scroll any further
+			return None
+		lastTop = visible[0]
+		distance = visible[0] - row if row < visible[0] else row - visible[-1]
+		# One notch scrolls 3 tracks
+		for _notch in range(min(20, (distance + 2) // 3)):
+			_scrollTree(vpBounds, 1 if row < visible[0] else -1, settle=0.01)
+		sleep(0.05)
+	return None
 
 
 def _dragVisibleRow(srcObj, dstObj, placeAfter=False, vpBounds=None, isLastRow=False):
@@ -602,8 +823,131 @@ def _dragVisibleRow(srcObj, dstObj, placeAfter=False, vpBounds=None, isLastRow=F
 	return True
 
 
+def getFreshPlaylistRows(tree):
+	"""Like getPlaylistRows, but reads the playlist from VLC again.
+
+	NVDA caches children, names and locations until the running script ends. Without dropping that cache,
+	a script that moves a track keeps seeing the order from before the move.
+	"""
+	baseObject.AutoPropertyObject.invalidateCaches()
+	return getPlaylistRows(tree)
+
+
+def _getTitles(rows):
+	return [getRowTitle(row) for row in rows]
+
+
+def _titlesAfterMove(titles, srcRow, dstRow, placeAfter=False):
+	"""Returns the order that titles should have once srcRow is dropped before (or after) dstRow."""
+	expected = list(titles)
+	title = expected.pop(srcRow)
+	insertAt = dstRow - 1 if srcRow < dstRow else dstRow
+	if placeAfter:
+		insertAt += 1
+	expected.insert(insertAt, title)
+	return expected
+
+
+def _isDirectlyNextTo(rows, title, dstTitle, placeAfter=False):
+	"""Returns True when a track called title is on screen directly above (or below) one called dstTitle.
+
+	After a move VLC can report tracks in the wrong order or twice, but their screen positions are right.
+	"""
+	if not title or not dstTitle or title == dstTitle:
+		return False
+	tops = []
+	dstRects = []
+	for row in rows:
+		name = getRowTitle(row)
+		if name not in (title, dstTitle):
+			continue
+		loc = row.location
+		if not loc or loc.height <= 0:
+			continue
+		if name == title:
+			tops.append(loc.top)
+		else:
+			dstRects.append(loc)
+	for loc in dstRects:
+		wanted = loc.top + loc.height if placeAfter else loc.top - loc.height
+		if any(abs(top - wanted) <= 3 for top in tops):
+			return True
+	return False
+
+
+def _isAtTop(rows, title, top):
+	"""Returns True when a track called title is on screen at the vertical position top."""
+	for row in rows:
+		if title and getRowTitle(row) == title:
+			loc = row.location
+			if loc and loc.height > 0 and abs(loc.top - top) <= 3:
+				return True
+	return False
+
+
+def _dragAndVerify(tree, rows, srcRow, dstRow, placeAfter=False, vpBounds=None):
+	"""Drags srcRow before (or after) dstRow, waits for VLC to reorder and returns whether it did so correctly."""
+	before = _getTitles(rows)
+	expected = _titlesAfterMove(before, srcRow, dstRow, placeAfter)
+	dropRow, dropAfter = dstRow, placeAfter
+	# When placing below a non-last row, dropping AboveItem on the next row
+	# is 100% equivalent and uses the most reliable Qt5 drop zone.
+	if (
+		placeAfter
+		and dstRow + 1 < len(rows)
+		and dstRow + 1 != srcRow
+		and isRowVisibleInViewport(rows[dstRow + 1], vpBounds)
+	):
+		dropRow, dropAfter = dstRow + 1, False
+	if not _dragVisibleRow(
+		rows[srcRow],
+		rows[dropRow],
+		placeAfter=dropAfter,
+		vpBounds=vpBounds,
+		isLastRow=(dropRow == len(rows) - 1),
+	):
+		return False
+	if expected == before:
+		# Tracks with the same title: the result can't be told apart
+		return True
+	# VLC reorders in the background. Never drag again before it had time to finish,
+	# because a second drag would move whichever track is in that row by then.
+	srcTitle, dstTitle = before[srcRow], before[dstRow]
+	canCheckNeighbour = not _isDirectlyNextTo(rows, srcTitle, dstTitle, placeAfter)
+	dstLoc = rows[dstRow].location
+	newRow = (dstRow - 1 if srcRow < dstRow else dstRow) + (1 if placeAfter else 0)
+	newTop = dstLoc.top + (newRow - dstRow) * dstLoc.height
+	canCheckTop = not _isAtTop(rows, srcTitle, newTop)
+	deadline = time() + 1.0
+	previous = None
+	while True:
+		rows = getFreshPlaylistRows(tree)
+		titles = _getTitles(rows)
+		if titles == expected:
+			return True
+		if canCheckNeighbour and _isDirectlyNextTo(rows, srcTitle, dstTitle, placeAfter):
+			return True
+		if canCheckTop and _isAtTop(rows, srcTitle, newTop):
+			return True
+		if titles != before and len(titles) == len(before) and titles == previous:
+			break
+		if time() >= deadline:
+			break
+		previous = titles
+		sleep(0.05)
+	log.info(
+		"VLC playlist: dragging row %d %s row %d gave a different order (changed: %s)",
+		srcRow,
+		"below" if placeAfter else "above",
+		dstRow,
+		titles != before,
+	)
+	return False
+
+
 def moveSingleRow(tree, srcRow, dstRow, placeAfter=False):
-	"""Moves a single row from srcRow to before (or after) dstRow, auto-scrolling if off-screen."""
+	"""Moves a single row from srcRow to before (or after) dstRow, auto-scrolling if off-screen.
+	Returns True only when the playlist shows the row in its new place."""
 	if srcRow == dstRow:
 		return True
 	if not placeAfter and srcRow == dstRow - 1:
@@ -618,7 +962,7 @@ def moveSingleRow(tree, srcRow, dstRow, placeAfter=False):
 	maxHops = 25
 
 	for _hop in range(maxHops):
-		rows = getPlaylistRows(tree)
+		rows = getFreshPlaylistRows(tree)
 		if not rows or curSrc < 0 or curSrc >= len(rows) or curDst < 0 or curDst >= len(rows):
 			return False
 
@@ -626,34 +970,14 @@ def moveSingleRow(tree, srcRow, dstRow, placeAfter=False):
 		if not vpBounds:
 			return False
 
-		srcObj = rows[curSrc]
-		if not isRowVisibleInViewport(srcObj, vpBounds):
-			try:
-				srcObj.scrollIntoView()
-				sleep(0.05)
-			except Exception:
-				pass
-			rows = getPlaylistRows(tree)
-			if curSrc >= len(rows):
+		if not isRowVisibleInViewport(rows[curSrc], vpBounds):
+			rows = _scrollToRow(tree, curSrc, vpBounds)
+			if not rows:
 				return False
-			srcObj = rows[curSrc]
-
-		if not isRowVisibleInViewport(srcObj, vpBounds):
-			return False
 
 		dstObj = rows[curDst]
 		if isRowVisibleInViewport(dstObj, vpBounds):
-			# When placing below a non-last row, dropping AboveItem on the next row (curDst + 1)
-			# is 100% equivalent and uses the most reliable Qt5 drop zone.
-			if placeAfter and (curDst + 1) < len(rows) and isRowVisibleInViewport(rows[curDst + 1], vpBounds):
-				return _dragVisibleRow(srcObj, rows[curDst + 1], placeAfter=False, vpBounds=vpBounds)
-			return _dragVisibleRow(
-				srcObj,
-				dstObj,
-				placeAfter=placeAfter,
-				vpBounds=vpBounds,
-				isLastRow=(curDst == len(rows) - 1),
-			)
+			return _dragAndVerify(tree, rows, curSrc, curDst, placeAfter=placeAfter, vpBounds=vpBounds)
 
 		# Destination is off-screen: step-drag to viewport edge, scroll, and continue
 		visIndices = [i for i, r in enumerate(rows) if isRowVisibleInViewport(r, vpBounds)]
@@ -663,17 +987,17 @@ def moveSingleRow(tree, srcRow, dstRow, placeAfter=False):
 		if curDst > visIndices[-1]:
 			edgeIdx = visIndices[-1]
 			if curSrc != edgeIdx:
-				if not _dragVisibleRow(srcObj, rows[edgeIdx], placeAfter=True):
+				if not _dragAndVerify(tree, rows, curSrc, edgeIdx, placeAfter=True, vpBounds=vpBounds):
 					return False
 				curSrc = edgeIdx
-			_scrollTree(vpBounds, -4)
+			_scrollPage(vpBounds, visIndices, curDst - visIndices[-1], -1)
 		elif curDst < visIndices[0]:
 			edgeIdx = visIndices[0]
 			if curSrc != edgeIdx:
-				if not _dragVisibleRow(srcObj, rows[edgeIdx], placeAfter=False):
+				if not _dragAndVerify(tree, rows, curSrc, edgeIdx, placeAfter=False, vpBounds=vpBounds):
 					return False
 				curSrc = edgeIdx
-			_scrollTree(vpBounds, 4)
+			_scrollPage(vpBounds, visIndices, visIndices[0] - curDst, 1)
 		else:
 			return False
 
@@ -691,6 +1015,9 @@ def _findRowBySignature(rows, sig, preferIdx=-1):
 	exactMatches = []
 	titleMatches = []
 	for idx, row in enumerate(rows):
+		if isinstance(row, _TrackRow) and getRowTitle(row) != title:
+			# Reading the duration takes longer, so only do it when the title matches
+			continue
 		rTitle, rDur = _rowSignature(row)
 		if rTitle == title and rDur == dur:
 			exactMatches.append(idx)
@@ -734,28 +1061,29 @@ def moveMultipleRows(tree, cutRows, targetRow, placeAfter=False):
 	Re-locates each cut item and the destination anchor by (title, duration) + visual row order
 	after every drop so Qt5 MSAA index/order shifts never break multi-item moves.
 
-	Returns (movedCount, finalFocusRow).
+	Returns (movedCount, finalFocusRow, failedCount).
 	"""
 	if not tree or not cutRows:
-		return (0, targetRow)
+		return (0, targetRow, 0)
 
-	initialRows = _sortVisibleRowsByTop(getPlaylistRows(tree))
+	initialRows = getFreshPlaylistRows(tree)
 	if not initialRows or targetRow < 0 or targetRow >= len(initialRows):
-		return (0, targetRow)
+		return (0, targetRow, 0)
 
 	# Snapshot (origIdx, (title, duration)) for every cut item and the anchor item
 	uniqueIndices = sorted(set(r for r in cutRows if 0 <= r < len(initialRows) and r != targetRow))
 	if not uniqueIndices:
-		return (0, targetRow)
+		return (0, targetRow, 0)
 
 	cutSpecs = [(idx, _rowSignature(initialRows[idx])) for idx in uniqueIndices]
 	anchorIdx = targetRow
 	anchorSig = _rowSignature(initialRows[targetRow])
 	movedCount = 0
+	doneCount = 0
 	finalFocus = targetRow
 
 	for stepNum, (expectedSrc, srcSig) in enumerate(cutSpecs):
-		rows = _sortVisibleRowsByTop(getPlaylistRows(tree))
+		rows = getFreshPlaylistRows(tree)
 		if not rows:
 			break
 
@@ -780,23 +1108,27 @@ def moveMultipleRows(tree, cutRows, targetRow, placeAfter=False):
 
 		alreadyInPlace = (not placeAfter and srcIdx == dstIdx - 1) or (placeAfter and srcIdx == dstIdx + 1)
 		if not alreadyInPlace:
-			ok = moveSingleRow(tree, srcIdx, dstIdx, placeAfter=placeAfter)
-			if not ok:
-				break
-			# Verify the move took effect in fresh rows; if not yet moved, retry once
-			afterRows = _sortVisibleRowsByTop(getPlaylistRows(tree))
-			newSrcIdx = _findRowBySignature(afterRows, srcSig, preferIdx=dstIdx)
-			newDstIdx = _findRowBySignature(afterRows, anchorSig, preferIdx=dstIdx)
-			if newSrcIdx == srcIdx and newDstIdx == dstIdx:
-				sleep(0.15)
-				ok = moveSingleRow(tree, srcIdx, dstIdx, placeAfter=placeAfter)
-				if not ok:
+			moved = False
+			for _attempt in range(3):
+				if moveSingleRow(tree, srcIdx, dstIdx, placeAfter=placeAfter):
+					moved = True
 					break
-
-		movedCount += 1
+				# Find both tracks again: a failed drag can leave the track in another row
+				rows = getFreshPlaylistRows(tree)
+				srcIdx = _findRowBySignature(rows, srcSig, preferIdx=srcIdx)
+				dstIdx = _findRowBySignature(rows, anchorSig, preferIdx=dstIdx)
+				if srcIdx < 0 or dstIdx < 0:
+					break
+				if srcIdx == (dstIdx + 1 if placeAfter else dstIdx - 1):
+					moved = True
+					break
+			if not moved:
+				break
+			movedCount += 1
+		doneCount += 1
 
 		# Re-locate moved item & anchor after drop to keep exact state for the next item
-		afterRows = _sortVisibleRowsByTop(getPlaylistRows(tree))
+		afterRows = getFreshPlaylistRows(tree)
 		movedNowIdx = _findRowBySignature(afterRows, srcSig, preferIdx=dstIdx)
 		if movedNowIdx >= 0:
 			finalFocus = movedNowIdx
@@ -813,4 +1145,4 @@ def moveMultipleRows(tree, cutRows, targetRow, placeAfter=False):
 			if newAnchorIdx >= 0:
 				anchorIdx = newAnchorIdx
 
-	return (movedCount, finalFocus)
+	return (movedCount, finalFocus, len(cutSpecs) - doneCount)

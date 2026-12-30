@@ -8,12 +8,14 @@
 
 from .py3compatibility import *
 from .playlistDrag import (
+	getFreshPlaylistRows,
 	getPlaylistRows,
 	getRowCellsOnSameRow,
 	getRowIndexForItem,
 	getRowTitle,
 	getRowTitleAndDuration,
 	getTrackContainerForItem,
+	isAtPlaylistEdge,
 	isInSourcesSidebar,
 	isPlaylistTrackContainer,
 	moveMultipleRows,
@@ -42,6 +44,7 @@ import globalVars
 from speech import speakObject, SpeechMode
 import tones
 import braille
+import core
 from time import sleep, time
 from scriptHandler import script
 from keyboardHandler import KeyboardInputGesture
@@ -105,7 +108,10 @@ class _MONITORINFO(ctypes.Structure):
 	]
 
 
-_user32 = ctypes.windll.user32
+# IMPORTANT: Use a private user32 instance, never ctypes.windll.user32, when declaring argtypes.
+# ctypes.windll.user32 is shared with NVDA itself. In NVDA 2025.3 and earlier, winUser passes a c_int to
+# GetWindowThreadProcessId, so a DWORD pointer declared there makes every NVDA event fail and NVDA go silent.
+_user32 = ctypes.WinDLL("user32")
 _WNDENUMPROC = ctypes.WINFUNCTYPE(wintypes.BOOL, wintypes.HWND, wintypes.LPARAM)
 _user32.IsWindowVisible.argtypes = [wintypes.HWND]
 _user32.IsWindowVisible.restype = wintypes.BOOL
@@ -728,6 +734,44 @@ class AppModule(appModuleHandler.AppModule):
 				ui.message(_("Selected {title}").format(title=title))
 	script_playlistToggleSelect.__doc__ = _("Toggles selection of the focused track in the VLC playlist.")
 
+	def reportPlaylistEdge(self, down):
+		if down:
+			# TRANSLATORS: Announced when pressing down arrow on the last track of the playlist
+			ui.message(_("End of playlist"))
+		else:
+			# TRANSLATORS: Announced when pressing up arrow on the first track of the playlist
+			ui.message(_("Beginning of playlist"))
+
+	def movePlaylistFocus(self, item, down, sendKey):
+		"""Sends an arrow key to the playlist, except on the last or first track, where VLC would change the volume."""
+		atEdge = isAtPlaylistEdge(item, down)
+		if atEdge:
+			self.reportPlaylistEdge(down)
+			return
+		if atEdge is False:
+			sendKey()
+			return
+		# Other lists, such as the sources: VLC changes the volume at their ends, so report it when that happens
+		fg = api.getForegroundObject()
+		before = self._getVolumeText(fg)
+		sendKey()
+		if before:
+			core.callLater(120, self._reportVolumeIfChanged, fg, before)
+
+	def _getVolumeText(self, mainWindow):
+		if not hasattr(mainWindow, "reportVolume"):
+			return ""
+		try:
+			display = mainWindow.volumeDisplay
+			return str(display.value or "").strip() if display else ""
+		except Exception:
+			return ""
+
+	def _reportVolumeIfChanged(self, mainWindow, before):
+		after = self._getVolumeText(mainWindow)
+		if after and after != before:
+			mainWindow.reportVolume()
+
 	def script_playlistSelectDown(self, gesture):
 		tree, rows, idx, inSidebar = self._getPlaylistContext()
 		if not tree or inSidebar:
@@ -741,6 +785,9 @@ class AppModule(appModuleHandler.AppModule):
 				self._plSelectionAnchor = idx
 			self._plSelectedRows.add(idx)
 		nextIdx = idx + 1
+		if idx >= 0 and nextIdx >= len(rows):
+			self.reportPlaylistEdge(down=True)
+			return
 		sendPlainArrowKey(down=True)
 		if 0 <= nextIdx < len(rows):
 			self._plSelectedRows.add(nextIdx)
@@ -761,6 +808,9 @@ class AppModule(appModuleHandler.AppModule):
 				self._plSelectionAnchor = idx
 			self._plSelectedRows.add(idx)
 		nextIdx = idx - 1
+		if idx == 0:
+			self.reportPlaylistEdge(down=False)
+			return
 		sendPlainArrowKey(down=False)
 		if 0 <= nextIdx < len(rows):
 			self._plSelectedRows.add(nextIdx)
@@ -842,18 +892,23 @@ class AppModule(appModuleHandler.AppModule):
 			return True
 
 		targetTitle, _targetDur = getRowTitleAndDuration(rows[targetIdx])
-		movedCount, focusRow = moveMultipleRows(tree, validCut, targetIdx, placeAfter=placeAfter)
+		movedCount, focusRow, failedCount = moveMultipleRows(tree, validCut, targetIdx, placeAfter=placeAfter)
 		self._plCutRows = []
 		self._plCutNames = []
 		self._plSelectedRows.clear()
 		self._plSelectionAnchor = None
+
+		if failedCount:
+			# TRANSLATORS: Announced when VLC did not move every cut playlist track to its new place
+			ui.message(_("Move not completed, {count} not moved. Check the playlist order").format(count=failedCount))
+			return True
 
 		if movedCount <= 0:
 			ui.message(_("Already in position, no items moved"))
 			return True
 
 		try:
-			newRows = getPlaylistRows(tree)
+			newRows = getFreshPlaylistRows(tree)
 			if 0 <= focusRow < len(newRows):
 				newRows[focusRow].setFocus()
 		except Exception:
@@ -897,7 +952,8 @@ class AppModule(appModuleHandler.AppModule):
 			return
 		if getTrackContainerForItem(focused) is not None:
 			mainKey = getattr(gesture, "mainKeyName", "").lower()
-			sendPlainArrowKey(down=(mainKey == "downarrow"))
+			down = mainKey == "downarrow"
+			self.movePlaylistFocus(focused, down, lambda: sendPlainArrowKey(down=down))
 			return
 		gesture.send()
 		fg = api.getForegroundObject()
@@ -2213,13 +2269,13 @@ class VLC_PlaylistTrackItem(IAccessible):
 		if self.role == controlTypes.Role.LISTITEM and self.windowText == u"StandardPLPanelClassWindow":
 			self._selectLegacyListItem(self.simpleNext)
 		else:
-			gesture.send()
+			self.appModule.movePlaylistFocus(self, True, gesture.send)
 
 	def script_previousItem(self, gesture):
 		if self.role == controlTypes.Role.LISTITEM and self.windowText == u"StandardPLPanelClassWindow":
 			self._selectLegacyListItem(self.simplePrevious)
 		else:
-			gesture.send()
+			self.appModule.movePlaylistFocus(self, False, gesture.send)
 
 	__gestures = {
 		"kb:downArrow": "nextItem",

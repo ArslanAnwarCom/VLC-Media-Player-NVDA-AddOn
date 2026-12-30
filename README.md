@@ -39,7 +39,7 @@ When focused in VLC's Playlist tracks list (docked or undocked), NVDA announces 
 
 | Shortcut (in Playlist Tracks) | Action |
 | :--- | :--- |
-| `Up` / `Down Arrow` | Move through playlist tracks (announces `Title, Duration`) without clearing selection |
+| `Up` / `Down Arrow` | Move through playlist tracks (announces `Title, Duration`) without clearing selection; says `Beginning of playlist` / `End of playlist` at the first / last track instead of changing the volume |
 | `Control+Up` / `Control+Down` | Move through playlist tracks without changing volume and without clearing selection (works with both Left and Right `Control`) |
 | `Control+Space` | Select or unselect the focused track (`Selected <title>, N items selected` / `Unselected <title>`) without pausing playback |
 | `Shift+Up` / `Shift+Down` | Extend selection to the previous or next track |
