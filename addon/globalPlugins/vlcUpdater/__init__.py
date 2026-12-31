@@ -28,7 +28,7 @@ ensureConfigSpec()
 
 class VLCPanel(SettingsPanel):
 	# TRANSLATORS: Settings panel title in NVDA Settings
-	title = _("VLC")
+	title = _("VLC Pro")
 
 	def makeSettings(self, settingsSizer):
 		ensureConfigSpec()
@@ -64,7 +64,7 @@ class VLCPanel(SettingsPanel):
 class GlobalPlugin(globalPluginHandler.GlobalPlugin):
 
 	# TRANSLATORS: Category for VLC add-on gestures in NVDA Input Gestures
-	scriptCategory = _("VLC")
+	scriptCategory = _("VLC Pro")
 
 	def __init__(self, *args, **kwargs):
 		super(GlobalPlugin, self).__init__(*args, **kwargs)

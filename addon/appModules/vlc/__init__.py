@@ -220,7 +220,7 @@ def formatSpeedMessage(speed):
 class AppModule(appModuleHandler.AppModule):
 
 	# TRANSLATORS: category for VLC input gestures
-	scriptCategory = _("VLC")
+	scriptCategory = _("VLC Pro")
 
 	speechOnDemand = {"speakOnDemand": True} if hasattr(SpeechMode, "onDemand") else {}
 
@@ -1006,7 +1006,7 @@ class VLC_application(qt.Application):
 class VLC_mainWindow(IAccessible):
 
 	# TRANSLATORS: category for VLC input gestures
-	scriptCategory = _("VLC")
+	scriptCategory = _("VLC Pro")
 
 	speechOnDemand = {"speakOnDemand": True} if hasattr(SpeechMode, "onDemand") else {}
 
@@ -1945,7 +1945,7 @@ class VLC_goToTimeField(IAccessible):
 	VLC exposes no name or value for it, so both come from the TimeEntry kept by the appModule."""
 
 	# TRANSLATORS: category for VLC input gestures
-	scriptCategory = _("VLC")
+	scriptCategory = _("VLC Pro")
 
 	_cache_name = False
 	_cache_value = False
