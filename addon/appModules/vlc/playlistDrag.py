@@ -12,6 +12,7 @@ import api
 import baseObject
 import controlTypes
 import IAccessibleHandler
+import inputCore
 from logHandler import log
 import winUser
 
@@ -34,6 +35,9 @@ _VK_LMENU = 0xA4
 _VK_RMENU = 0xA5
 _VK_UP = 0x26
 _VK_DOWN = 0x28
+_VK_HOME = 0x24
+_VK_END = 0x23
+_MODIFIER_KEYS = (_VK_LMENU, _VK_RMENU, _VK_LCONTROL, _VK_RCONTROL, _VK_LSHIFT, _VK_RSHIFT)
 _KEYEVENTF_EXTENDEDKEY = 0x0001
 _KEYEVENTF_KEYUP = 0x0002
 _SIDEBAR_NODE_NAMES = ("media library", "my computer", "local network", "internet", "discs")
@@ -53,19 +57,102 @@ def _isKeyPhysicallyDown(vk):
 		return False
 
 
-def _sendKeyEvent(vk, keyUp=False):
+def _sendKeyEvent(vk, keyUp=False, scan=None):
 	import ctypes
-	scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0) & 0xFF
+	if scan is None:
+		scan = ctypes.windll.user32.MapVirtualKeyW(vk, 0) & 0xFF
 	winUser.keybd_event(vk, scan, _keyEventFlags(vk, keyUp=keyUp), 0)
 
 
 def releaseModifierKeys():
 	"""Releases Alt FIRST (while Ctrl is still down so Windows never activates the menu bar), then Ctrl and Shift."""
-	for vk in (_VK_LMENU, _VK_RMENU, _VK_LCONTROL, _VK_RCONTROL, _VK_LSHIFT, _VK_RSHIFT):
+	for vk in _MODIFIER_KEYS:
 		try:
-			_sendKeyEvent(vk, keyUp=True)
+			# Scan code 0 lets HeldModifiers tell these from keys the user releases
+			_sendKeyEvent(vk, keyUp=True, scan=0)
 		except Exception:
 			pass
+
+
+_MOVE_KEYS = (_VK_UP, _VK_DOWN, _VK_HOME, _VK_END)
+
+
+class KeyRepeatPause(object):
+	"""Pauses the automatic repeat of a held arrow key, Home or End, so that NVDA can finish an announcement.
+
+	Every repeated key interrupts speech. Keys that the user presses again always get through.
+	"""
+
+	def __init__(self):
+		self._down = set()
+		self._pausedUntil = 0.0
+		inputCore.decide_handleRawKey.register(self._onRawKey)
+
+	def terminate(self):
+		inputCore.decide_handleRawKey.unregister(self._onRawKey)
+
+	def pause(self, seconds):
+		self._pausedUntil = time() + seconds
+
+	def _onRawKey(self, vkCode, scanCode, pressed):
+		if scanCode == 0 or vkCode not in _MOVE_KEYS:
+			return True
+		if not pressed:
+			self._down.discard(vkCode)
+			return True
+		if vkCode not in self._down:
+			self._down.add(vkCode)
+			self._pausedUntil = 0.0
+			return True
+		if time() < self._pausedUntil:
+			return False
+		if self._pausedUntil:
+			# Let only one repeat through, until the command it runs pauses the repeat again
+			self._pausedUntil = time() + 0.5
+		return True
+
+
+class HeldModifiers(object):
+	"""Releases Ctrl, Shift and Alt for VLC while a track is dragged, and presses those still held again afterwards.
+
+	The user can keep Ctrl+Shift down and move a track several times. Windows can't tell whether a key
+	is still held after its release was simulated, so this watches the keyboard during the drag.
+	Arrow keys, Home and End pressed during the drag are dropped, because they would move VLC's focus.
+	"""
+
+	def __init__(self):
+		self._held = set()
+
+	def _onRawKey(self, vkCode, scanCode, pressed):
+		if scanCode == 0:
+			# Simulated by this add-on
+			return True
+		if vkCode in _MODIFIER_KEYS:
+			if pressed:
+				self._held.add(vkCode)
+				return False
+			self._held.discard(vkCode)
+			return True
+		return not (pressed and vkCode in _MOVE_KEYS)
+
+	def __enter__(self):
+		inputCore.decide_handleRawKey.register(self._onRawKey)
+		self._held.update(vk for vk in _MODIFIER_KEYS if _isKeyPhysicallyDown(vk))
+		releaseModifierKeys()
+		return self
+
+	def __exit__(self, *excInfo):
+		try:
+			pressed = [vk for vk in _MODIFIER_KEYS if vk in self._held]
+			for vk in pressed:
+				_sendKeyEvent(vk, keyUp=False, scan=0)
+			for vk in pressed:
+				if vk not in self._held:
+					# Released by the user just before it was pressed again here
+					_sendKeyEvent(vk, keyUp=True, scan=0)
+		finally:
+			inputCore.decide_handleRawKey.unregister(self._onRawKey)
+		return False
 
 
 def sendPlainArrowKey(down=True):
@@ -236,6 +323,47 @@ def _readTrackRows(tree):
 	])
 
 
+def isTracksTable(tree):
+	"""Returns True when tree is VLC's tracks table. Unlike the sources list, it has several columns."""
+	return bool(tree) and _getColumnCount(tree) > 1
+
+
+def getFocusedRowIndex(rows, guess=-1):
+	"""Returns the index of the track that has the keyboard focus in VLC, or -1. guess is checked first."""
+	if 0 <= guess < len(rows) and rows[guess].hasFocus:
+		return guess
+	for idx, row in enumerate(rows):
+		if idx != guess and row.location.height > 0 and row.hasFocus:
+			return idx
+	return -1
+
+
+def focusRow(tree, row):
+	"""Clicks the track at index row to focus it, because VLC ignores accessibility requests to focus a track."""
+	rows = getFreshPlaylistRows(tree)
+	if not 0 <= row < len(rows):
+		return False
+	if rows[row].hasFocus:
+		return True
+	vpBounds = getViewportBounds(tree)
+	if not isRowVisibleInViewport(rows[row], vpBounds):
+		rows = _scrollToRow(tree, row, vpBounds) if vpBounds else None
+		if not rows:
+			return False
+	loc = rows[row].location
+	# Away from where drags start, so that VLC never sees a double click, which would play the track
+	x = loc.left + min(60, max(20, loc.width // 3)) + 32
+	_moveMouseAbsolute(x, loc.top + loc.height // 2)
+	winUser.mouse_event(winUser.MOUSEEVENTF_LEFTDOWN, 0, 0, 0, 0)
+	winUser.mouse_event(winUser.MOUSEEVENTF_LEFTUP, 0, 0, 0, 0)
+	deadline = time() + 0.3
+	while time() < deadline:
+		sleep(0.02)
+		if rows[row].hasFocus:
+			return True
+	return False
+
+
 def isAtPlaylistEdge(item, down):
 	"""Returns whether the focus is on the last (down) or first track, or None if that can't be determined.
 
@@ -362,13 +490,13 @@ def _getHeaderHeight(tree):
 		pass
 	try:
 		for child in tree.children:
-			if child.role in (controlTypes.Role.HEADER, controlTypes.Role.COLUMNHEADER):
+			if child.role in (controlTypes.Role.HEADER, controlTypes.Role.TABLECOLUMNHEADER):
 				loc = child.location
 				if loc and loc.height > 0:
 					return loc.height
 			elif child.role == controlTypes.Role.LIST:
 				first = child.firstChild
-				if first and first.role == controlTypes.Role.COLUMNHEADER:
+				if first and first.role == controlTypes.Role.TABLECOLUMNHEADER:
 					loc = child.location
 					if loc and loc.height > 0:
 						return loc.height
@@ -433,7 +561,7 @@ def _extractRowsFromChildren(children):
 		return []
 
 	# Detect whether Qt5 exposes individual multi-column cells as sibling items
-	headerCount = len([ch for ch in children if ch.role == controlTypes.Role.COLUMNHEADER])
+	headerCount = len([ch for ch in children if ch.role == controlTypes.Role.TABLECOLUMNHEADER])
 	if headerCount and len(items) % headerCount == 0:
 		# Hidden columns have cells too, so counting the visible cells isn't enough
 		return _sortVisibleRowsByTop(items[::headerCount])
@@ -515,7 +643,7 @@ def getPlaylistRows(tree, focusedItem=None):
 
 	# Fallback: step one level into a non-header child container
 	for ch in children:
-		if ch.role not in (controlTypes.Role.HEADER, controlTypes.Role.COLUMNHEADER, controlTypes.Role.SCROLLBAR):
+		if ch.role not in (controlTypes.Role.HEADER, controlTypes.Role.TABLECOLUMNHEADER, controlTypes.Role.SCROLLBAR):
 			try:
 				subRows = _extractRowsFromChildren(list(ch.children))
 				if subRows:

@@ -8,6 +8,10 @@
 
 from .py3compatibility import *
 from .playlistDrag import (
+	HeldModifiers,
+	KeyRepeatPause,
+	focusRow,
+	getFocusedRowIndex,
 	getFreshPlaylistRows,
 	getPlaylistRows,
 	getRowCellsOnSameRow,
@@ -18,6 +22,7 @@ from .playlistDrag import (
 	isAtPlaylistEdge,
 	isInSourcesSidebar,
 	isPlaylistTrackContainer,
+	isTracksTable,
 	moveMultipleRows,
 	sendPlainArrowKey,
 )
@@ -45,6 +50,7 @@ from speech import speakObject, SpeechMode
 import tones
 import braille
 import core
+import queueHandler
 from time import sleep, time
 from scriptHandler import script
 from keyboardHandler import KeyboardInputGesture
@@ -228,6 +234,11 @@ class AppModule(appModuleHandler.AppModule):
 		super(AppModule, self).__init__(*args, **kwargs)
 		self.tpItemIndex = 100
 		self.anchoredPlaylist = False
+		#: Until this time, focus events come from Control+L opening the playlist, which was already announced
+		self._playlistOpeningUntil = 0.0
+		#: Until this time, focus events come from moving a track with Control+Shift, which was already announced
+		self._trackMovedUntil = 0.0
+		self._moveKeyRepeat = KeyRepeatPause()
 		self._isRecording = False
 		self._isMuted = False
 		self._isFullscreen = False
@@ -256,11 +267,15 @@ class AppModule(appModuleHandler.AppModule):
 			gui.mainFrame.sysTrayIcon.Bind(wx.EVT_MENU, self.onVLCMenu, self.VLCSettingsItem)
 
 	def terminate(self):
+		self._moveKeyRepeat.terminate()
 		try:
 			if not hasattr(settingsDialogs, 'SettingsPanel'):
 				self.prefsMenu.RemoveItem(self.VLCSettingsItem)
 		except Exception:
 			pass
+
+	def isPlaylistOpening(self):
+		return time() < self._playlistOpeningUntil
 
 	def resetPlaylistSelection(self):
 		self._plSelectedRows.clear()
@@ -347,6 +362,8 @@ class AppModule(appModuleHandler.AppModule):
 			clsList.insert(0, VLC_PlaylistTrackItem)
 		elif obj.role in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST, controlTypes.Role.TABLE):
 			clsList.insert(0, VLC_PlaylistTree)
+		elif obj.role == controlTypes.Role.SPLITBUTTON:
+			clsList.insert(0, VLC_Splitter)
 		if obj.role == controlTypes.Role.EDITABLETEXT and obj.parent.__class__ == VLC_pane:
 			clsList.insert(0, VLC_EditableText)
 
@@ -635,14 +652,15 @@ class AppModule(appModuleHandler.AppModule):
 		if focused and focused.role == controlTypes.Role.EDITABLETEXT:
 			gesture.send()
 			return
+		fg = api.getForegroundObject()
+		wasOpen = hasattr(fg, "isAnchoredPlaylistOpen") and fg.isAnchoredPlaylistOpen(forceCheck=True)
 		gesture.send()
 		sleep(0.2)
-		fg = api.getForegroundObject()
 		if hasattr(fg, "isAnchoredPlaylistOpen"):
 			if fg.isAnchoredPlaylistOpen(forceCheck=True):
 				self.anchoredPlaylist = True
 				# TRANSLATORS: Announced when VLC anchored playlist is opened
-				ui.message(_("Playlist"))
+				ui.message(_("Playlist opened"))
 				# If focus stayed stuck on the main window, move into the playlist target
 				curFocus = api.getFocusObject()
 				if curFocus == fg or (curFocus and curFocus.role == controlTypes.Role.WINDOW):
@@ -655,9 +673,12 @@ class AppModule(appModuleHandler.AppModule):
 								fg.mouseClick()
 						except Exception:
 							pass
-			else:
-				self.anchoredPlaylist = False
+				self._playlistOpeningUntil = time() + 1.0
+			elif wasOpen:
+				self._playlistOpeningUntil = 0.0
 				self.resetPlaylistSelection()
+				# VLC sends no focus event here, so NVDA would stay on a track of the hidden playlist
+				api.setFocusObject(fg)
 				# TRANSLATORS: Announced when VLC anchored playlist is closed
 				ui.message(_("Playlist closed"))
 	# TRANSLATORS: message shown in Input gestures dialog for this script
@@ -944,6 +965,76 @@ class AppModule(appModuleHandler.AppModule):
 			gesture.send()
 	script_playlistPasteAfter.__doc__ = _("Moves cut playlist track(s) below the focused track.")
 
+	def reportTrackMove(self, text):
+		"""Announces the result of a move, after NVDA has handled the Control and Shift keys that were pressed again.
+
+		NVDA silences speech when Control is pressed, so a message spoken straight away would be cut off.
+		"""
+		core.callLater(30, queueHandler.queueFunction, queueHandler.eventQueue, ui.message, text)
+
+	def moveFocusedTrack(self, where):
+		"""Moves only the focused track: where is "up", "down", "first" or "last"."""
+		# Long enough for any move. It is shortened when the result is announced.
+		self._moveKeyRepeat.pause(60)
+		try:
+			self._moveFocusedTrack(where)
+		finally:
+			self._moveKeyRepeat.pause(1.2)
+
+	def _moveFocusedTrack(self, where):
+		tree = getTrackContainerForItem(api.getFocusObject())
+		if not isTracksTable(tree):
+			# NVDA's focus can still be on the sources list while VLC's focus is already on the tracks
+			tree = getattr(api.getForegroundObject(), "anchoredPlaylist", None)
+			if not isTracksTable(tree):
+				ui.message(_("Focus the playlist tracks list first"))
+				return
+		rows = getFreshPlaylistRows(tree)
+		if not rows:
+			ui.message(_("Playlist is empty"))
+			return
+		src = getFocusedRowIndex(rows, getRowIndexForItem(tree, api.getFocusObject(), rows))
+		if src < 0:
+			ui.message(_("No track focused"))
+			return
+		last = len(rows) - 1
+		down = where in ("down", "last")
+		if src == (last if down else 0):
+			self.reportPlaylistEdge(down)
+			return
+		dst = {"up": src - 1, "down": src + 1, "first": 0, "last": last}[where]
+		target = getRowTitleAndDuration(rows[dst])[0]
+		with HeldModifiers():
+			moved, newRow, failed = moveMultipleRows(tree, [src], dst, placeAfter=down)
+			if moved and not failed:
+				# VLC moves the focus to another track when it moves the focused one
+				focusRow(tree, dst)
+		if failed or not moved:
+			# The tracks may be in other rows now, so the selection can't be trusted
+			self.resetPlaylistSelection()
+			self.reportTrackMove(_("Move not completed, {count} not moved. Check the playlist order").format(count=1))
+			return
+		# Selected and cut tracks are stored by position
+		order = list(range(len(rows)))
+		order.insert(dst, order.pop(src))
+		newPositions = {old: new for new, old in enumerate(order)}
+		self._plSelectedRows = {newPositions[r] for r in self._plSelectedRows if r in newPositions}
+		self._plCutRows = [newPositions.get(r, r) for r in self._plCutRows]
+		self._plSelectionAnchor = newPositions.get(self._plSelectionAnchor)
+		self._trackMovedUntil = time() + 0.3
+		if where == "first":
+			# TRANSLATORS: Announced after moving the focused track to the beginning of the playlist
+			self.reportTrackMove(_("Moved to the beginning"))
+		elif where == "last":
+			# TRANSLATORS: Announced after moving the focused track to the end of the playlist
+			self.reportTrackMove(_("Moved to the end"))
+		elif down:
+			# TRANSLATORS: Announced after moving the focused track one place down
+			self.reportTrackMove(_("Moved below {target}").format(target=target))
+		else:
+			# TRANSLATORS: Announced after moving the focused track one place up
+			self.reportTrackMove(_("Moved above {target}").format(target=target))
+
 	@script(**speechOnDemand)
 	def script_appVolumeControl(self, gesture):
 		focused = api.getFocusObject()
@@ -1101,8 +1192,11 @@ class VLC_mainWindow(IAccessible):
 				continue
 			for child in children:
 				try:
+					# Lists inside a hidden panel don't report that they are invisible, only the panel does
+					if controlTypes.State.INVISIBLE in child.states:
+						continue
 					role = child.role
-					if role in targetRoles and controlTypes.State.INVISIBLE not in child.states:
+					if role in targetRoles:
 						return child
 					# Never recurse into trees/lists (which can hold hundreds of playlist tracks)
 					if role not in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST):
@@ -1154,10 +1248,11 @@ class VLC_mainWindow(IAccessible):
 				continue
 			for child in children:
 				try:
+					if controlTypes.State.INVISIBLE in child.states:
+						continue
 					role = child.role
 					if (
 						role in (controlTypes.Role.TREEVIEW, controlTypes.Role.LIST)
-						and controlTypes.State.INVISIBLE not in child.states
 						and isPlaylistTrackContainer(child)
 					):
 						return child
@@ -1923,7 +2018,8 @@ class VLC_pane(qt.LayeredPane):
 	def event_focusEntered(self):
 		if self.simpleParent and self.simpleParent.role == controlTypes.Role.PANEL:
 			# Announces the anchored playlist
-			speakObject(self.simpleParent)
+			if not self.appModule.isPlaylistOpening():
+				speakObject(self.simpleParent)
 			self.appModule.anchoredPlaylist = True
 
 
@@ -2201,13 +2297,54 @@ class VLC_AnchoredPlaylist(IAccessible):
 	pass
 
 
-class VLC_PlaylistTree(IAccessible):
-	pass
+class VLC_PlaylistMoveKeys(IAccessible):
+	"""Keys that move the focused track. They are not in the app module, so that they keep selecting text in edit fields."""
+
+	# TRANSLATORS: category for VLC input gestures
+	scriptCategory = _("VLC Pro")
+
+	def script_moveTrackUp(self, gesture):
+		self.appModule.moveFocusedTrack("up")
+	script_moveTrackUp.__doc__ = _("Moves the focused playlist track up one place.")
+
+	def script_moveTrackDown(self, gesture):
+		self.appModule.moveFocusedTrack("down")
+	script_moveTrackDown.__doc__ = _("Moves the focused playlist track down one place.")
+
+	def script_moveTrackToBeginning(self, gesture):
+		self.appModule.moveFocusedTrack("first")
+	script_moveTrackToBeginning.__doc__ = _("Moves the focused playlist track to the beginning of the playlist.")
+
+	def script_moveTrackToEnd(self, gesture):
+		self.appModule.moveFocusedTrack("last")
+	script_moveTrackToEnd.__doc__ = _("Moves the focused playlist track to the end of the playlist.")
+
+	__gestures = {
+		"kb:control+shift+upArrow": "moveTrackUp",
+		"kb:control+shift+downArrow": "moveTrackDown",
+		"kb:control+shift+home": "moveTrackToBeginning",
+		"kb:control+shift+end": "moveTrackToEnd",
+	}
 
 
-class VLC_PlaylistTrackItem(IAccessible):
+class VLC_PlaylistTree(VLC_PlaylistMoveKeys):
+
+	def _get_isPresentableFocusAncestor(self):
+		if self.appModule.isPlaylistOpening():
+			return False
+		return super(VLC_PlaylistTree, self).isPresentableFocusAncestor
+
+
+class VLC_Splitter(IAccessible):
+	"""The divider around the playlist lists, which NVDA would call a split button when focus goes inside it."""
+	isPresentableFocusAncestor = False
+
+
+class VLC_PlaylistTrackItem(VLC_PlaylistMoveKeys):
 
 	def event_gainFocus(self):
+		if time() < self.appModule._trackMovedUntil:
+			return
 		# In VLC's multi-column Detailed List (Title, Duration, Album), Qt5 can focus the Duration cell;
 		# read both Title and Duration cleanly regardless of which column currently has focus.
 		cells = getRowCellsOnSameRow(self)
@@ -2231,6 +2368,9 @@ class VLC_PlaylistTrackItem(IAccessible):
 				ui.message(", ".join(parts))
 				return
 
+		if not self.name and self.appModule.isPlaylistOpening():
+			# VLC first focuses an unnamed item of the Sources list, before the focus moves to the tracks
+			return
 		super(VLC_PlaylistTrackItem, self).event_gainFocus()
 		# Zero overhead when nothing is selected or cut
 		if not self.appModule._plSelectedRows and not self.appModule._plCutRows:

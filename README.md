@@ -31,7 +31,7 @@ The add-on's own messages and settings are in English.
 | `Control+T` | Open VLC's **Go to Time** dialog with spoken **hours, minutes and seconds** (see [Go to Time Dialog Shortcuts](#go-to-time-dialog-shortcuts)) |
 | `S` | Stop playback (`Stopped` / `Already stopped`) |
 | `F` / `F11` | Toggle full screen (`Full Screen is shown` / `Exited full screen`, or `Full screen not available` when no video is playing) |
-| `Control+L` | Toggle VLC Playlist view (announces `Playlist` / `Playlist closed` and focuses the tracks list directly) |
+| `Control+L` | Toggle VLC Playlist view (announces `Playlist opened` / `Playlist closed` and focuses the tracks list directly) |
 | `Control+Tab` | Bring layered VLC dialogs/panels or the anchored playlist to the front |
 | `Escape` | Cancel a pending playlist cut or clear playlist selection, exit full screen (`Exited full screen`), or leave a stuck Qt5 menu and return focus |
 
@@ -43,6 +43,8 @@ When focused in VLC's Playlist tracks list (docked or undocked), NVDA announces 
 | :--- | :--- |
 | `Up` / `Down Arrow` | Move through playlist tracks (announces `Title, Duration`) without clearing selection; says `Beginning of playlist` / `End of playlist` at the first / last track instead of changing the volume |
 | `Control+Up` / `Control+Down` | Move through playlist tracks without changing volume and without clearing selection (works with both Left and Right `Control`) |
+| `Control+Shift+Up` / `Control+Shift+Down` | Move the focused track up or down one place (`Moved above <track>` / `Moved below <track>`, or `Beginning of playlist` / `End of playlist` when it can't go further). Keep `Control+Shift` held to move it several places. If the arrow is held too, NVDA pauses after each move to announce it |
+| `Control+Shift+Home` / `Control+Shift+End` | Move the focused track to the beginning or end of the playlist (`Moved to the beginning` / `Moved to the end`); this takes longer in long playlists |
 | `Control+Space` | Select or unselect the focused track (`Selected <title>, N items selected` / `Unselected <title>`) without pausing playback |
 | `Shift+Up` / `Shift+Down` | Extend selection to the previous or next track |
 | `Control+A` | Select all tracks in the playlist |
